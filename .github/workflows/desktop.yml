@@ -38,7 +38,6 @@ jobs:
   desktop:
     if: >-
       !(github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      contains(github.event.head_commit.message, '[retry-release]') &&
       contains(github.event.head_commit.message, '[reuse-installers]'))
     strategy:
       fail-fast: false
@@ -167,7 +166,6 @@ jobs:
   reuse:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      contains(github.event.head_commit.message, '[retry-release]') &&
       contains(github.event.head_commit.message, '[reuse-installers]')
     runs-on: ubuntu-latest
     permissions:
@@ -175,7 +173,10 @@ jobs:
       contents: read
     strategy:
       matrix:
-        artifact: [devtools-ubuntu-latest-x64, devtools-macos-15-intel-x64, devtools-macos-15-arm64]
+        artifact:
+          - devtools-ubuntu-latest-x64
+          - devtools-macos-15-intel-x64
+          - ${{ contains(github.event.head_commit.message, '[cross-arm64]') && 'devtools-macos-15-intel-arm64' || 'devtools-macos-15-arm64' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -186,11 +187,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: ${{ matrix.artifact }}
+          RETRY_RELEASE: ${{ contains(github.event.head_commit.message, '[retry-release]') }}
         run: |
           set -euo pipefail
           tag="v$(node -p "require('./package.json').version")"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          git diff --quiet "refs/tags/$tag" HEAD -- . ':(exclude).github/workflows/**' ':(exclude)README.md'
+          sources=(. ':(exclude).github/workflows/**' ':(exclude)README.md')
+          if [[ "$RETRY_RELEASE" == true ]]; then
+            git diff --quiet "refs/tags/$tag" HEAD -- "${sources[@]}"
+          else
+            # Preflight only. The Windows test harness is never packaged.
+            sources+=(':(exclude)scripts/windows-directory-smoke.ps1')
+          fi
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$ARTIFACT&per_page=50" \
             --jq '.artifacts[] | select(.expired == false) | .workflow_run.id' > candidates
           while read -r run; do
@@ -201,7 +209,7 @@ jobs:
               (.head_branch == "main" or .head_branch == $tag)' source.json >/dev/null || continue
             sha=$(jq -r .head_sha source.json)
             git merge-base --is-ancestor "$sha" HEAD || continue
-            git diff --quiet "$sha" HEAD -- . ':(exclude).github/workflows/**' ':(exclude)README.md' || continue
+            git diff --quiet "$sha" HEAD -- "${sources[@]}" || continue
             echo "Using $ARTIFACT from run $run at $sha"
             gh run download "$run" --name "$ARTIFACT" --dir recovered
             exit 0

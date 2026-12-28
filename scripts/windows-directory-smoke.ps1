@@ -16,6 +16,32 @@ using System.Text;
 using System.Threading;
 
 public static class DirectoryWizard {
+    // Use the Unicode Shell interface even when the runner uses a Western code page.
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    class ShellLink {}
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, IntPtr findData, uint flags);
+    }
+    public static string ShortcutTarget(string file) {
+        var link = new ShellLink();
+        try {
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(file, 0);
+            var path = new StringBuilder(260);
+            ((IShellLinkW)link).GetPath(path, path.Capacity, IntPtr.Zero, 0);
+            return path.ToString();
+        } finally { Marshal.ReleaseComObject(link); }
+    }
+    [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, StringBuilder path, uint size, uint flags);
+    public static string FinalPath(string file) {
+        using var handle = System.IO.File.OpenHandle(file);
+        var path = new StringBuilder(1024);
+        uint length = GetFinalPathNameByHandle(handle, path, (uint)path.Capacity, 2); // VOLUME_NAME_NT
+        if (length == 0 || length >= path.Capacity) throw new Exception("Cannot resolve file " + file);
+        return path.ToString();
+    }
+
     delegate bool Visitor(IntPtr child, IntPtr data);
     [DllImport("user32")] static extern bool EnumChildWindows(IntPtr parent, Visitor visit, IntPtr data);
     [DllImport("user32")] static extern IntPtr GetDlgItem(IntPtr parent, int id);
@@ -101,7 +127,6 @@ $default = Join-Path $env:LOCALAPPDATA 'Programs\DevTools Workbench'
 $links = foreach ($folder in 'DesktopDirectory', 'Programs') {
   Join-Path ([Environment]::GetFolderPath($folder)) 'DevTools Workbench.lnk'
 }
-$shell = New-Object -ComObject WScript.Shell
 $scratch = Join-Path $env:RUNNER_TEMP ("installer-" + [guid]::NewGuid())
 $previousExe = $env:DEVTOOLS_APP_EXECUTABLE
 $mapping = $null
@@ -118,8 +143,10 @@ function Assert-CustomInstallation {
     throw "Expected the executable only under $destination"
   }
   foreach ($link in $links) {
-    if (-not [IO.File]::Exists($link) -or $shell.CreateShortcut($link).TargetPath -ne $exe) {
-      throw "Missing or incorrect shortcut $link"
+    if (-not [IO.File]::Exists($link)) { throw "Missing shortcut $link" }
+    $target = [DirectoryWizard]::ShortcutTarget($link)
+    if (-not [IO.File]::Exists($target) -or [DirectoryWizard]::FinalPath($target) -ne [DirectoryWizard]::FinalPath($exe)) {
+      throw "Shortcut $link points to '$target', expected '$exe'"
     }
   }
 }
