@@ -175,6 +175,17 @@ try {
   }
   Assert-CustomInstallation
 
+  $stage = 'reject a copied uninstaller outside the installed directory'
+  $copy = Join-Path $occupied 'Uninstall.exe'
+  Copy-Item -LiteralPath $uninstaller -Destination $copy
+  # LICENSE is also in the application's uninstall manifest.
+  [IO.File]::WriteAllText("$occupied\LICENSE", 'keep')
+  Start-Process -FilePath $copy -ArgumentList '/S' -Wait
+  if ([IO.File]::ReadAllText("$occupied\LICENSE") -ne 'keep') {
+    throw 'A copied uninstaller changed files outside the registered directory'
+  }
+  Assert-CustomInstallation
+
   $stage = 'uninstall and preserve unrelated files'
   $marker = "$destination\user-file.txt"
   [IO.File]::WriteAllText($marker, 'keep')

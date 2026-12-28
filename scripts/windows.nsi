@@ -44,6 +44,8 @@ LangString MoveApp ${LANG_ENGLISH} "DevTools Workbench is installed in $1. To ch
 LangString MoveApp ${LANG_SIMPCHINESE} "已安装在 $1。要更换目录，请先卸载旧版，再重新安装。已保存的连接会保留。"
 LangString NotWritable ${LANG_ENGLISH} "Cannot write to $INSTDIR. Choose a folder you can write to."
 LangString NotWritable ${LANG_SIMPCHINESE} "无法写入 $INSTDIR。请选择当前用户可写的文件夹。"
+LangString WrongUninstaller ${LANG_ENGLISH} "This folder is not your registered installation. Uninstall DevTools Workbench from Windows Settings > Apps."
+LangString WrongUninstaller ${LANG_SIMPCHINESE} "此目录与当前用户的安装位置不符。请在 Windows「设置 → 应用」中卸载 DevTools Workbench。"
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -137,13 +139,16 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
-  !insertmacro CheckAppClosed
   ReadRegStr $1 HKCU "${UNINSTALL_KEY}" "InstallLocation"
-  ${If} $1 == $INSTDIR
-    Delete "$DESKTOP\${NAME}.lnk"
-    Delete "$SMPROGRAMS\${NAME}.lnk"
-    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  ${If} $1 != $INSTDIR
+    MessageBox MB_OK|MB_ICONSTOP "$(WrongUninstaller)" /SD IDOK
+    SetErrorLevel 13
+    Abort
   ${EndIf}
+  !insertmacro CheckAppClosed
+  Delete "$DESKTOP\${NAME}.lnk"
+  Delete "$SMPROGRAMS\${NAME}.lnk"
+  DeleteRegKey HKCU "${UNINSTALL_KEY}"
   !include "out/windows-uninstall.nsh"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
