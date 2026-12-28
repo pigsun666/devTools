@@ -47,7 +47,7 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - os: macos-15
+          - os: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && contains(github.event.head_commit.message, '[retry-release]') && contains(github.event.head_commit.message, '[cross-arm64]') && 'macos-15-intel' || 'macos-15' }}
             arch: arm64
           # Unsigned packages use the same cross-platform NSIS script as local builds.
           - os: ${{ inputs.sign && 'windows-2022' || 'ubuntu-latest' }}
@@ -60,7 +60,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          architecture: ${{ matrix.arch }}
+          architecture: ${{ matrix.os == 'macos-15-intel' && 'x64' || matrix.arch }}
           cache: npm
       - run: npm ci
       - run: npm run check
@@ -115,18 +115,38 @@ jobs:
         timeout-minutes: 5
         shell: bash
         run: |
+          set -euo pipefail
           dmg="$(find out/make -name '*.dmg' -print -quit)"
+          hdiutil verify "$dmg"
           mkdir -p "$RUNNER_TEMP/devtools-dmg"
           hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$RUNNER_TEMP/devtools-dmg"
           trap 'hdiutil detach "$RUNNER_TEMP/devtools-dmg"' EXIT
           ditto "$RUNNER_TEMP/devtools-dmg/DevTools Workbench.app" "$RUNNER_TEMP/DevTools Workbench.app"
-          DEVTOOLS_APP_EXECUTABLE="$RUNNER_TEMP/DevTools Workbench.app/Contents/MacOS/DevTools Workbench" node scripts/desktop-smoke.mjs
+          bundle="$RUNNER_TEMP/DevTools Workbench.app"
+          exe="$bundle/Contents/MacOS/DevTools Workbench"
+          version=$(node -p "require('./package.json').version")
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Contents/Info.plist")" = "$version"
+          if [[ "${{ matrix.arch }}" == arm64 && "$(uname -m)" == x86_64 ]]; then
+            echo 'Cross-built ARM64 package. Verify all launchers and test its ASAR in the same Electron version on Intel.'
+            codesign --verify --deep --strict "$bundle"
+            for binary in "$exe" "$bundle/Contents/Frameworks/Electron Framework.framework/Electron Framework" "$bundle"/Contents/Frameworks/*Helper*.app/Contents/MacOS/*; do
+              lipo "$binary" -verify_arch arm64
+            done
+            export HOST_ELECTRON="$(node -p 'require("electron")')"
+            export DMG_ASAR="$bundle/Contents/Resources/app.asar"
+            exe="$RUNNER_TEMP/check-arm64-app"
+            printf '%s\n' '#!/bin/bash' 'exec "$HOST_ELECTRON" "$@" "$DMG_ASAR"' > "$exe"
+            chmod +x "$exe"
+            echo 'arm64 built on x86_64' > out/make/ARM64-CROSS-BUILD.txt
+          fi
+          DEVTOOLS_APP_EXECUTABLE="$exe" node scripts/desktop-smoke.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: devtools-${{ matrix.os }}-${{ matrix.arch }}
           path: |
             out/make/**/*.dmg
             out/make/**/*Setup*.exe
+            out/make/ARM64-CROSS-BUILD.txt
           if-no-files-found: error
 
   reuse:
@@ -257,6 +277,9 @@ jobs:
           fi
           notes="releases/$TAG.md"
           test -s "$notes"
+          if [[ -f "installers/ARM64-CROSS-BUILD.txt" ]]; then
+            printf '\n\n**Apple 芯片版验证范围**　此 DMG 在 Intel Mac 上交叉构建，已校验 ARM64 架构、应用签名完整性及安装包中的程序逻辑。因 GitHub ARM64 构建机无可用容量，本次未在 Apple 芯片设备上原生启动。\n' >> "$notes"
+          fi
           mkdir publish
           for arch in x64 arm64; do
             cp "installers/DevTools Workbench-$version-$arch.dmg" "publish/DevTools-Workbench-$version-macOS-$arch.dmg"
