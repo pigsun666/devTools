@@ -1,0 +1,66 @@
+name: devtools-integration
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: devtools
+      POSTGRES_USER: devtools
+      POSTGRES_PASSWORD: devtools
+    ports: ["127.0.0.1:15432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U devtools -d devtools"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:16379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  redis-cluster:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:17000:17000"
+      - "127.0.0.1:17001:17001"
+      - "127.0.0.1:17002:17002"
+    command:
+      - sh
+      - -ec
+      - |
+        for port in 17000 17001 17002; do
+          mkdir -p /tmp/redis-$$port
+          redis-server --port "$$port" --bind 0.0.0.0 --protected-mode no \
+            --cluster-enabled yes --cluster-config-file /tmp/redis-$$port/nodes.conf \
+            --cluster-announce-ip 127.0.0.1 --cluster-announce-port "$$port" \
+            --dir /tmp/redis-$$port --daemonize yes
+        done
+        if ! redis-cli -p 17000 cluster info | grep -q 'cluster_slots_assigned:16384'; then
+          redis-cli --cluster create 127.0.0.1:17000 127.0.0.1:17001 127.0.0.1:17002 --cluster-yes
+        fi
+        while redis-cli -p 17000 ping >/dev/null; do sleep 2; done
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -p 17000 cluster info | grep -q 'cluster_state:ok'"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  kafka:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.3.18
+    ports:
+      - "127.0.0.1:19092:19092"
+      - "127.0.0.1:18081:8081"
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --kafka-addr=0.0.0.0:19092
+      - --advertise-kafka-addr=127.0.0.1:19092
+      - --schema-registry-addr=0.0.0.0:8081
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health", "--exit-when-healthy", "-X", "brokers=127.0.0.1:19092"]
+      interval: 2s
+      timeout: 4s
+      retries: 30

@@ -1,0 +1,64 @@
+{
+  "name": "devtools-workbench",
+  "productName": "DevTools Workbench",
+  "version": "0.2.13",
+  "description": "A local desktop workbench for PostgreSQL, Redis and Kafka",
+  "author": "DevTools Workbench",
+  "private": true,
+  "main": "dist/desktop/main/index.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "prebuild": "node -e \"require('node:fs').rmSync('dist/desktop', {recursive:true, force:true})\"",
+    "build": "tsc -p tsconfig.desktop.json && vite build",
+    "start": "npm run build && electron .",
+    "test": "tsx --test tests/*.test.ts",
+    "package": "npm run build && electron-forge package",
+    "make": "npm run build && electron-forge make",
+    "make:win": "npm run package -- --platform=win32 --arch=x64 && node scripts/make-win.mjs",
+    "test:desktop": "npm run build && node scripts/desktop-smoke.mjs"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-sql": "^6.10.0",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
+    "@confluentinc/schemaregistry": "^1.0.0",
+    "@lezer/highlight": "^1.2.5",
+    "electron-squirrel-startup": "^1.0.1",
+    "ioredis": "^5.8.0",
+    "kafkajs": "^2.2.4",
+    "lucide-react": "^0.554.0",
+    "pg": "^8.16.0",
+    "protobufjs": "^7.5.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "sql-formatter": "^15.9.1",
+    "ssh2": "^1.17.0",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "^7.10.2",
+    "@electron-forge/maker-dmg": "^7.10.2",
+    "@electron-forge/maker-squirrel": "^7.10.2",
+    "@types/electron-squirrel-startup": "^1.0.2",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.15.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@types/ssh2": "^1.15.0",
+    "electron": "45.3.1",
+    "playwright-core": "^1.58.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.2.0"
+  },
+  "config": {
+    "forge": "./forge.config.cjs"
+  }
+}

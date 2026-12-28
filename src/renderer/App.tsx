@@ -1,0 +1,1183 @@
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import {
+  ArrowUpRight,
+  ChevronDown,
+  ChevronRight,
+  Clock3,
+  Database,
+  Ellipsis,
+  FileDown,
+  FileUp,
+  Folder,
+  FolderTree,
+  LockKeyhole,
+  PanelLeft,
+  PanelRight,
+  Plug,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings2,
+  Square,
+  Table2,
+  X,
+} from 'lucide-react';
+import { blankConnection, toolOrder, type Connection, type ConnectionSummary, type Tool } from '../shared/contracts';
+import { ConnectionForm } from './ConnectionForm';
+import { tableCommands, type TableCommand } from './postgres/TableMenu';
+import { PostgresTree, visibleDatabaseNames, type PgTreeObject, type WorkspaceCommand } from './PostgresTree';
+import { PostgresWorkspace, type WorkspaceRuntimeInfo } from './PostgresWorkspace';
+import { TreeInspectionPanel, type SidebarInspection } from './postgres/TreeInspection';
+import { useContextMenu } from './ContextMenu';
+import { ThemeControl } from './ThemeControl';
+import { CommandPalette } from './CommandPalette';
+import { tabCloseEntries } from './tab-actions';
+import { RedisWorkspace } from './RedisWorkspace';
+import { KafkaWorkspace } from './KafkaWorkspace';
+import {
+  loadLayoutState,
+  saveLayoutState,
+  type PersistedTab,
+} from './layout-store';
+import {
+  bridge,
+  Button,
+  Confirm,
+  Empty,
+  environments,
+  errorMessage,
+  formatShortcut,
+  IconButton,
+  Kbd,
+  Notice,
+  Skeleton,
+  StatusMessage,
+  toast,
+  ToastViewport,
+  toolIcons,
+  toolLabels,
+  useRequest,
+} from './ui';
+
+type Tab = { id: string; tool: Tool } & (
+  | { type: 'connection'; summary: ConnectionSummary; revision: number; database?: string; schema?: string; object?: PgTreeObject; command?: WorkspaceCommand; ddlRequest?: number }
+  | { type: 'form'; draft: Connection }
+);
+
+export function App() {
+  const initialLayout = useRef(loadLayoutState());
+  const [tool, setTool] = useState<Tool>(initialLayout.current.tool);
+  const [tabs, setTabs] = useState<Tab[]>([]);
+  const [active, setActive] = useState<string | null>(null);
+  const [activatedTabs, setActivatedTabs] = useState<Set<string>>(() => new Set());
+  const [summaries, setSummaries] = useState<ConnectionSummary[]>([]);
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState('');
+  const [status, setStatus] = useState('正在读取连接配置…');
+  const [runtimeInfo, setRuntimeInfo] = useState<WorkspaceRuntimeInfo>({});
+  const [confirm, setConfirm] = useState<ConnectionSummary | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState(initialLayout.current.sidebarWidth);
+  const [inspectorWidth, setInspectorWidth] = useState(initialLayout.current.inspectorWidth);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [navigationVisible, setNavigationVisible] = useState(initialLayout.current.navigationVisible);
+  const [inspectorVisible, setInspectorVisible] = useState(initialLayout.current.inspectorVisible);
+  const [sidebarInspection, setSidebarInspection] = useState<SidebarInspection>();
+  const [sidebarFilter, setSidebarFilter] = useState('');
+  const [expandedConnections, setExpandedConnections] = useState<Record<string, boolean>>(initialLayout.current.expandedConnections);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const lastTab = useRef<Partial<Record<Tool, string>>>({});
+  const closedStack = useRef<Tab[]>([]);
+  const activeTabElement = useRef<HTMLDivElement>(null);
+  const dirtyTabs = useRef(new Set<string>());
+  const restoredLayout = useRef(false);
+  const [discardAction, setDiscardAction] = useState<() => void>();
+  const dragging = useRef<{ x: number; width: number } | null>(null);
+  const request = useRequest();
+  const tabMenu = useContextMenu('标签操作');
+  const rowMenu = useContextMenu('连接操作');
+
+  const current = tabs.find((tab) => tab.id === active);
+  const activeDatabase = current?.type === 'connection' && current.tool === 'postgres' && current.database ? current : undefined;
+  const isProductionActive = current?.type === 'connection' && current.summary.environment === 'production';
+
+  const visible = summaries.filter((summary) => summary.tool === tool &&
+    [summary.name, summary.host, summary.group].some(value => value.toLowerCase().includes(sidebarFilter.trim().toLowerCase())));
+  const recent = visible.length > 5
+    ? [...visible].filter((summary) => summary.lastUsed).sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0)).slice(0, 3)
+    : [];
+  const emptyRecent = [...summaries]
+    .filter(item => item.tool === tool)
+    .sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0))
+    .slice(0, 4);
+
+  const groups = new Map<string, ConnectionSummary[]>();
+  for (const summary of visible) {
+    const group = summary.group || '默认';
+    const entries = groups.get(group) ?? [];
+    entries.push(summary);
+    groups.set(group, entries);
+  }
+
+  async function refresh() {
+    try {
+      const list = await bridge().list();
+      setSummaries(list);
+      setReady(true);
+      setStatus('就绪');
+      setError('');
+      if (!restoredLayout.current) {
+        restoredLayout.current = true;
+        restoreTabs(list);
+      }
+    } catch (reason) {
+      setError(errorMessage(reason));
+      setStatus('连接配置暂不可用');
+    }
+  }
+
+  function restoreTabs(list: ConnectionSummary[]) {
+    const byId = new Map(list.map(item => [item.id, item]));
+    const restored: Tab[] = [];
+    let targetIndex = 0;
+    for (const [index, saved] of initialLayout.current.tabs.entries()) {
+      if (saved?.type === 'connection' && saved.connectionId) {
+        const summary = byId.get(saved.connectionId);
+        if (!summary) continue;
+        if (index === initialLayout.current.activeTabIndex) targetIndex = restored.length;
+        restored.push(databaseTab(
+          summary,
+          saved.database,
+          saved.schema,
+          saved.object,
+          saved.command as WorkspaceCommand | undefined,
+        ));
+      }
+    }
+    if (restored.length) {
+      setTabs(restored);
+      const targetTab = restored[targetIndex];
+      if (targetTab) {
+        setTool(targetTab.tool);
+        setActive(targetTab.id);
+        setActivatedTabs(new Set([targetTab.id]));
+      }
+    }
+  }
+
+  useEffect(() => { void refresh(); }, []);
+  useEffect(() => { activeTabElement.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }, [active]);
+
+  useEffect(() => {
+    if (!active) return;
+    setActivatedTabs(current => {
+      if (current.has(active)) return current;
+      const next = new Set(current);
+      next.add(active);
+      return next;
+    });
+  }, [active]);
+
+  useEffect(() => {
+    if (!ready) return;
+    const connections = tabs.filter(tab => tab.type === 'connection');
+    const persistable: PersistedTab[] = connections.map(tab => ({
+      type: 'connection',
+      connectionId: tab.summary.id,
+      database: tab.database,
+      schema: tab.schema,
+      object: tab.object,
+      command: tab.command,
+    }));
+    const activeTabIndex = connections.findIndex(tab => tab.id === active);
+    saveLayoutState({
+      tool,
+      sidebarWidth,
+      inspectorWidth,
+      navigationVisible,
+      inspectorVisible,
+      expandedConnections,
+      tabs: persistable,
+      activeTabIndex,
+    });
+  }, [ready, tool, sidebarWidth, inspectorWidth, navigationVisible, inspectorVisible, expandedConnections, tabs, active]);
+
+  function afterDiscard(changes: boolean, next: () => void) {
+    if (changes) setDiscardAction(() => next);
+    else next();
+  }
+
+  function hasConnectionChanges(id: string) {
+    return tabs.some(tab => tab.type === 'connection' && tab.summary.id === id && dirtyTabs.current.has(tab.id));
+  }
+
+  function focus(tab: Tab) {
+    setSidebarInspection(undefined);
+    lastTab.current[tab.tool] = tab.id;
+    setTool(tab.tool);
+    setActive(tab.id);
+    setSidebarOpen(false);
+  }
+
+  function add(tab: Tab) {
+    setTabs((current) => current.some((item) => item.id === tab.id) ? current : [...current, tab]);
+    focus(tab);
+  }
+
+  function create() {
+    const existing = tabs.find((tab) => tab.type === 'form' && !tab.draft.id && tab.tool === tool);
+    if (existing) focus(existing);
+    else add({ type: 'form', id: crypto.randomUUID(), draft: blankConnection(tool), tool });
+  }
+
+  function switchTool(next: Tool) {
+    setSidebarInspection(undefined);
+    setTool(next);
+    setSidebarFilter('');
+    const nextTab = tabs.find((tab) => tab.id === lastTab.current[next]) ?? tabs.findLast(tab => tab.tool === next);
+    setActive(nextTab?.id ?? null);
+    setSidebarOpen(false);
+  }
+
+  function close(id: string) {
+    closeTabs([id]);
+  }
+
+  function closeTabs(ids: string[]) {
+    const targets = new Set(ids);
+    afterDiscard(ids.some(id => dirtyTabs.current.has(id)), () => {
+      const closedItems = tabs.filter(item => targets.has(item.id) && item.type !== 'form');
+      if (closedItems.length) {
+        closedStack.current = [...closedStack.current, ...closedItems].slice(-12);
+      }
+      const remaining = tabs.filter(item => !targets.has(item.id));
+      setTabs(remaining);
+      for (const name of toolOrder) {
+        const last = lastTab.current[name];
+        if (last && targets.has(last)) lastTab.current[name] = remaining.findLast(item => item.tool === name)?.id;
+      }
+      if (active && targets.has(active)) {
+        const index = tabs.findIndex(item => item.id === active);
+        const replacement = tabs.slice(index + 1).find(item => !targets.has(item.id) && item.tool === tool)
+          ?? remaining.findLast(item => item.tool === tool) ?? remaining.at(-1);
+        if (replacement) focus(replacement);
+        else setActive(null);
+      }
+    });
+  }
+
+  function reopenLastClosedTab() {
+    const restored = closedStack.current.pop();
+    if (!restored) return;
+    add(restored);
+  }
+
+  function databaseTab(summary: ConnectionSummary, database?: string, schema?: string, object?: PgTreeObject, command?: WorkspaceCommand): Tab {
+    const id = database === undefined
+      ? `connection-${summary.id}`
+      : `database-${JSON.stringify([summary.id, database, schema ?? null, object?.kind ?? null, object?.name ?? null, object?.identity ?? null, command && command !== 'data' ? command : null])}`;
+    return { type: 'connection', id, tool: summary.tool, summary, revision: 0, database, schema, object, command };
+  }
+
+  function open(summary: ConnectionSummary, database?: string, schema?: string, object?: PgTreeObject, command?: WorkspaceCommand) {
+    if (command === 'ddl' && object) {
+      const tab = databaseTab(summary, database, schema, object);
+      setTabs(current => current.some(item => item.id === tab.id)
+        ? current.map(item => item.id === tab.id && item.type === 'connection' ? { ...item, ddlRequest: (item.ddlRequest ?? 0) + 1 } : item)
+        : [...current, { ...tab, ddlRequest: 1 }]);
+      focus(tab);
+      return;
+    }
+    const tab = databaseTab(summary, database, schema, object, command);
+    if (!command || command === 'data' || command === 'ddl' || command === 'browseTables') { add(tab); return; }
+    afterDiscard(dirtyTabs.current.has(tab.id), () => {
+      setTabs(current => current.some(item => item.id === tab.id)
+        ? current.map(item => item.id === tab.id && item.type === 'connection' ? { ...item, revision: item.revision + 1 } : item)
+        : [...current, tab]);
+      focus(tab);
+    });
+  }
+
+  function autoOpen(summary: ConnectionSummary, names: string[]) {
+    const targets = [...new Set(summary.autoOpenDatabases ?? [])].filter(name => names.includes(name))
+      .map(database => databaseTab(summary, database));
+    if (targets.length) setTabs(current => [...current, ...targets.filter(tab => !current.some(item => item.id === tab.id))]);
+  }
+
+  function importProfiles() {
+    void request.execute(() => bridge().importConnections(), (results) => {
+      if (!results.length) return;
+      setSummaries(items => [...items, ...results]);
+      setStatus(`已导入 ${results.length} 个连接，请检查认证设置。`);
+      toast.success(`已导入 ${results.length} 个连接配置`);
+    });
+  }
+
+  function exportProfiles() {
+    void request.execute(() => bridge().exportConnections(), saved => {
+      if (saved) {
+        setStatus('已导出 PostgreSQL 连接配置');
+        toast.success('已导出 PostgreSQL 连接配置（不含密码与私钥）');
+      }
+    });
+  }
+
+  function connected(summary: ConnectionSummary) {
+    setStatus(`已连接 ${summary.name}`);
+    setSummaries((items) => items.map((item) => item.id === summary.id ? { ...item, lastUsed: Date.now() } : item));
+  }
+
+  function edit(summary: ConnectionSummary) {
+    const id = `edit-${summary.id}`;
+    const existing = tabs.find((tab) => tab.id === id);
+    if (existing) focus(existing);
+    else afterDiscard(hasConnectionChanges(summary.id), () => void request.execute(() => bridge().get(summary.id), (draft) => add({ type: 'form', id, tool: draft.tool, draft })));
+  }
+
+  function saved(tabId: string, summary: ConnectionSummary) {
+    setSummaries((items) => [...items.filter((item) => item.id !== summary.id), summary]);
+    setTabs((items) => items.flatMap((item) => {
+      if (item.id === tabId) return [];
+      return item.type === 'connection' && item.summary.id === summary.id ? [{ ...item, summary, revision: item.revision + 1 }] : [item];
+    }));
+    setStatus('连接配置已加密保存');
+    toast.success(`「${summary.name}」已加密保存`);
+    open(summary);
+  }
+
+  function remove(summary: ConnectionSummary) {
+    setConfirm(null);
+    void request.execute(() => bridge().remove(summary.id), () => {
+      setSidebarInspection(value => value?.connectionId === summary.id ? undefined : value);
+      setSummaries((items) => items.filter((item) => item.id !== summary.id));
+      const ids = [`connection-${summary.id}`, `edit-${summary.id}`];
+      const belongsToConnection = (tab: Tab) =>
+        ids.includes(tab.id) || (tab.type === 'connection' && tab.summary.id === summary.id);
+      setTabs((items) => items.filter((item) => !belongsToConnection(item)));
+      if (current && belongsToConnection(current)) setActive(null);
+      setStatus('已删除连接');
+      toast.info(`已删除连接「${summary.name}」`);
+    });
+  }
+
+  function handleTabBarPlus() {
+    if (activeDatabase && activeDatabase.command !== 'browseTables') {
+      window.dispatchEvent(new CustomEvent('devtools:new-query', { detail: { tabId: activeDatabase.id } }));
+      return;
+    }
+    create();
+  }
+
+  function reorderTab(sourceId: string, targetId: string) {
+    if (sourceId === targetId) return;
+    setTabs(items => {
+      const from = items.findIndex(item => item.id === sourceId);
+      const to = items.findIndex(item => item.id === targetId);
+      if (from < 0 || to < 0) return items;
+      const copy = [...items];
+      const [moved] = copy.splice(from, 1);
+      copy.splice(to, 0, moved);
+      return copy;
+    });
+  }
+
+  useEffect(() => {
+    function keyboard(event: KeyboardEvent) {
+      if (document.querySelector('dialog[open]')) return;
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && !event.altKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setPaletteOpen(open => !open);
+        return;
+      }
+      if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Tab' && tabs.length > 1) {
+        event.preventDefault();
+        const idx = tabs.findIndex(item => item.id === active);
+        const step = event.shiftKey ? -1 : 1;
+        const nextTab = tabs[(idx + step + tabs.length) % tabs.length];
+        if (nextTab) focus(nextTab);
+        return;
+      }
+      if (!mod || event.altKey || event.repeat) return;
+      const key = event.key.toLowerCase();
+      if (!event.shiftKey && key === 'n') {
+        event.preventDefault();
+        create();
+      } else if (!event.shiftKey && key === 't' && activeDatabase) {
+        event.preventDefault();
+        window.dispatchEvent(new CustomEvent('devtools:new-query', { detail: { tabId: activeDatabase.id } }));
+      } else if (event.shiftKey && key === 't') {
+        event.preventDefault();
+        reopenLastClosedTab();
+      } else if (!event.shiftKey && key === 'w' && active) {
+        event.preventDefault();
+        close(active);
+      } else if (!event.shiftKey && /^[1-9]$/.test(key)) {
+        const index = Number(key) - 1;
+        const target = tabs[index];
+        if (target) {
+          event.preventDefault();
+          focus(target);
+        }
+      }
+    }
+    window.addEventListener('keydown', keyboard);
+    return () => window.removeEventListener('keydown', keyboard);
+  }, [active, tabs, tool, activeDatabase]);
+
+  const tabTitle = (tab: Tab) => {
+    if (tab.type === 'connection') {
+      if (tab.command === 'browseTables') return `表 · ${tab.database}`;
+      const action = tab.command && tab.command !== 'data' && tableCommands.find(([key]) => key === tab.command)?.[1];
+      if (action) return `${action.replace('…', '')} · ${tab.object?.name ?? tab.schema ?? tab.database}`;
+      if (tab.object) return `${tab.object.name} · ${tab.database}`;
+      if (tab.schema) return `${tab.schema} · ${tab.database}`;
+      return tab.database ? `${tab.database} · ${tab.summary.name}` : tab.summary.name;
+    }
+    return tab.draft.id ? `编辑 ${tab.draft.name}` : '新建连接';
+  };
+  const shortTitle = (tab: Tab) => tab.type === 'connection' && (!tab.command || tab.command === 'data')
+    ? tab.object?.name ?? tab.schema ?? tab.database ?? tab.summary.name : tabTitle(tab);
+
+  function navigateSidebar(schema: string, name: string, kind: PgTreeObject['kind'], identity = '') {
+    setSidebarInspection(current => current && {
+      connectionId: current.connectionId, connectionName: current.connectionName, database: current.database,
+      key: JSON.stringify([current.database, schema, kind, name, identity]), schema, title: name, kind,
+      object: { schema, name, kind, identity },
+    });
+  }
+
+  const overviewInspection = tool === 'postgres' && inspectorVisible && sidebarInspection;
+  function withOverviewInspection(contents: ReactNode, shown = true) {
+    return (
+      <div className="pg-overview-split">
+        <div className="pg-overview-main">{contents}</div>
+        {shown && overviewInspection && (
+          <aside className="pg-inspector" aria-label="对象检查器">
+            <TreeInspectionPanel selection={overviewInspection} visible onNavigate={navigateSidebar} />
+          </aside>
+        )}
+      </div>
+    );
+  }
+
+  function openRowMenu(anchor: HTMLElement, summary: ConnectionSummary, fromEvent?: React.MouseEvent<HTMLElement>) {
+    const entries = [
+      { label: '打开连接', action: () => open(summary) },
+      { label: '编辑连接设置', action: () => edit(summary) },
+      { label: '删除连接', danger: true, separator: true, action: () => setConfirm(summary) },
+    ];
+    if (fromEvent) rowMenu.show(fromEvent, entries);
+    else rowMenu.open(anchor, entries);
+  }
+
+  function summaryRow(summary: ConnectionSummary, recentRow = false) {
+    const Icon = toolIcons[summary.tool];
+    const overview = tabs.find(tab => tab.id === `connection-${summary.id}`);
+    const expanded = !!expandedConnections[summary.id];
+    const postgres = summary.tool === 'postgres';
+    const isCurrent = current?.type === 'connection' && current.summary.id === summary.id;
+    return (
+      <div key={recentRow ? `recent-${summary.id}` : summary.id} className="connection-entry">
+        <div
+          className={`connection-row${isCurrent ? ' is-current' : ''}`}
+          onContextMenu={!recentRow ? event => openRowMenu(event.currentTarget, summary, event) : undefined}
+        >
+          {postgres && !recentRow && (
+            <IconButton
+              className="pg-connection-toggle"
+              icon={ChevronRight}
+              label={`${expanded ? '折叠' : '展开'} ${summary.name} 的数据库`}
+              aria-expanded={expanded}
+              onClick={() => setExpandedConnections(current => ({ ...current, [summary.id]: !expanded }))}
+            />
+          )}
+          <button
+            type="button"
+            className="connection-open"
+            title={`${summary.host}:${summary.port}`}
+            onClick={() => {
+              if (postgres && !expanded) setExpandedConnections(current => ({ ...current, [summary.id]: true }));
+              open(summary);
+            }}
+          >
+            <Icon size={14} strokeWidth={1.65} />
+            <span>{summary.name}</span>
+            {summary.environment === 'production' && <small className="production-label">生产</small>}
+          </button>
+          {!recentRow && (
+            <IconButton
+              icon={Ellipsis}
+              label={`管理 ${summary.name}`}
+              aria-haspopup="menu"
+              onClick={event => openRowMenu(event.currentTarget, summary)}
+            />
+          )}
+        </div>
+        {summary.tool === 'postgres' && !recentRow && (
+          <PostgresTree
+            key={overview?.type === 'connection' ? overview.revision : 0}
+            connection={summary}
+            expanded={expanded}
+            selectedKey={sidebarInspection?.connectionId === summary.id ? sidebarInspection.key : undefined}
+            onInspect={target => {
+              setSidebarInspection({ ...target, connectionId: summary.id, connectionName: summary.name });
+              setInspectorVisible(true);
+            }}
+            onOpen={(database, schema, object, command) => open(summary, database, schema, object, command)}
+          />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className={`app${isProductionActive ? ' is-production-active' : ''}`}>
+      <header className="titlebar">
+        <div className="titlebar-brand">
+          <span className="brand-dot" aria-hidden="true" />
+          <span>DevTools</span>
+          <span className="pg-muted">· {toolLabels[tool]}</span>
+        </div>
+
+        <div className="titlebar-center">
+          <button
+            type="button"
+            className="palette-trigger"
+            aria-label="打开命令面板"
+            title={`命令面板 (${formatShortcut(['mod', 'K'])})`}
+            onClick={() => setPaletteOpen(true)}
+          >
+            <Search size={13} aria-hidden />
+            <span>搜索连接、表或命令…</span>
+            <Kbd keys={['mod', 'K']} />
+          </button>
+        </div>
+
+        <div className="titlebar-actions">
+          <Button className="mobile-connections" size="sm" onClick={() => setSidebarOpen((open) => !open)} aria-expanded={sidebarOpen}>连接</Button>
+          <ThemeControl />
+          {tool === 'postgres' && (
+            <div className="pg-layout-controls" role="group" aria-label="工作区布局">
+              <IconButton className="pg-navigation-toggle" icon={PanelLeft} label="连接导航" aria-pressed={navigationVisible} onClick={() => setNavigationVisible(value => !value)} />
+              <IconButton icon={PanelRight} label="对象检查器" aria-pressed={inspectorVisible} disabled={!activeDatabase && !sidebarInspection} onClick={() => setInspectorVisible(value => !value)} />
+            </div>
+          )}
+        </div>
+      </header>
+
+      <div
+        className={`desktop with-rail${tool === 'postgres' ? ' pg-desktop' : ''}${tool === 'postgres' && !navigationVisible ? ' pg-nav-hidden' : ''}${sidebarOpen ? ' show-sidebar' : ''}`}
+        style={{ '--sidebar-width': `${sidebarWidth}px` } as CSSProperties}
+      >
+        <nav className="tool-rail" aria-label="工具切换">
+          {toolOrder.map(name => {
+            const Icon = toolIcons[name];
+            return (
+              <button
+                key={name}
+                type="button"
+                className="rail-item"
+                aria-label={toolLabels[name]}
+                aria-pressed={tool === name}
+                title={toolLabels[name]}
+                onClick={() => switchTool(name)}
+              >
+                <Icon size={17} strokeWidth={1.65} />
+              </button>
+            );
+          })}
+        </nav>
+
+        <aside className="connections" aria-label="连接列表">
+          <div className="sidebar-heading">
+            <h2>{toolLabels[tool]} 连接</h2>
+            <div className="controls">
+              {tool === 'postgres' && (
+                <>
+                  <IconButton icon={FileUp} label="导入 PostgreSQL 连接配置" disabled={request.pending} onClick={importProfiles} />
+                  <IconButton icon={FileDown} label="导出 PostgreSQL 连接配置" disabled={request.pending || !summaries.some(item => item.tool === 'postgres')} onClick={exportProfiles} />
+                </>
+              )}
+              <IconButton icon={Plus} label="新建连接" title={`新建连接 (${formatShortcut(['mod', 'N'])})`} onClick={create} />
+            </div>
+          </div>
+
+          {tool === 'postgres' && (
+            <div className="pg-sidebar-filter">
+              <input className="input" aria-label="筛选连接" placeholder="筛选连接" value={sidebarFilter} onChange={event => setSidebarFilter(event.target.value)} />
+            </div>
+          )}
+
+          <div className="sidebar-content">
+            {!ready && !error && <Skeleton rows={5} compact />}
+            {ready && visible.length === 0 && <p className="sidebar-empty">{sidebarFilter ? '没有匹配的连接' : '还没有已保存的连接'}</p>}
+            {error && <div className="sidebar-empty"><Button onClick={() => void refresh()}>重试读取</Button></div>}
+            {!!recent.length && (
+              <div className="connection-group">
+                <div className="group-name"><Clock3 size={12} />最近使用</div>
+                {recent.map((item) => summaryRow(item, true))}
+              </div>
+            )}
+            {Array.from(groups, ([name, entries]) => (
+              <details className="connection-group" key={name} open>
+                <summary className="group-name">
+                  <ChevronDown size={12} className="group-chevron" />
+                  <Folder size={12} />
+                  {name}
+                </summary>
+                {entries.map((entry) => summaryRow(entry))}
+              </details>
+            ))}
+          </div>
+
+          <div className="sidebar-footer"><LockKeyhole size={12} />本地加密存储</div>
+        </aside>
+
+        <div
+          className="divider"
+          role="separator"
+          tabIndex={0}
+          aria-label="调整连接列表宽度"
+          aria-orientation="vertical"
+          aria-valuemin={175}
+          aria-valuemax={390}
+          aria-valuenow={sidebarWidth}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+            event.preventDefault();
+            setSidebarWidth((width) => Math.min(390, Math.max(175, width + (event.key === 'ArrowRight' ? 12 : -12))));
+          }}
+          onPointerDown={(event) => {
+            dragging.current = { x: event.clientX, width: sidebarWidth };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (!dragging.current) return;
+            setSidebarWidth(Math.min(390, Math.max(175, dragging.current.width + event.clientX - dragging.current.x)));
+          }}
+          onPointerUp={() => { dragging.current = null; }}
+          onLostPointerCapture={() => { dragging.current = null; }}
+        />
+
+        <main className="workspace">
+          <div className="workspace-tabbar">
+            <div
+              className="tabs"
+              role="group"
+              aria-label="工作区标签"
+              onKeyDown={event => {
+                if (!(event.target instanceof HTMLButtonElement) || !event.target.classList.contains('tab-name')) return;
+                const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('.tab-name'));
+                const index = buttons.indexOf(event.target);
+                const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: buttons.length - 1 }[event.key];
+                if (next === undefined) return;
+                event.preventDefault();
+                buttons[Math.max(0, Math.min(next, buttons.length - 1))]?.focus();
+              }}
+            >
+              {tabs.map((tab) => {
+                const Icon = tab.type === 'connection' && tab.tool === 'postgres'
+                  ? tab.object?.kind === 'table' || tab.command === 'browseTables' ? Table2 : tab.schema && !tab.object ? FolderTree : Database
+                  : toolIcons[tab.tool];
+                const name = shortTitle(tab);
+                const menuEntries = () => tabCloseEntries(tabs.map(item => item.id), tab.id, closeTabs);
+                const target = tab.type === 'connection' ? [tab.summary.name, tab.database, tab.schema, tab.object?.name].filter(Boolean).join(' / ') : tabTitle(tab);
+                const duplicate = tabs.some(item => item.id !== tab.id && shortTitle(item) === name);
+                const context = duplicate && tab.type === 'connection' && tab.database
+                  ? [tab.summary.name, tab.object || tab.schema ? tab.database : undefined, tab.object && tab.schema].filter(Boolean).join(' / ') : '';
+                return (
+                  <div
+                    key={tab.id}
+                    ref={active === tab.id ? activeTabElement : undefined}
+                    className={`tab${active === tab.id ? ' active' : ''}`}
+                    draggable
+                    onDragStart={() => setDraggingTabId(tab.id)}
+                    onDragOver={event => {
+                      if (draggingTabId && draggingTabId !== tab.id) event.preventDefault();
+                    }}
+                    onDrop={event => {
+                      event.preventDefault();
+                      if (draggingTabId) reorderTab(draggingTabId, tab.id);
+                      setDraggingTabId(null);
+                    }}
+                    onDragEnd={() => setDraggingTabId(null)}
+                    onAuxClick={event => {
+                      if (event.button === 1) {
+                        event.preventDefault();
+                        close(tab.id);
+                      }
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="tab-name"
+                      aria-label={tabTitle(tab)}
+                      aria-pressed={active === tab.id}
+                      onClick={() => focus(tab)}
+                      title={target}
+                      onContextMenu={event => tabMenu.show(event, menuEntries())}
+                      onKeyDown={event => {
+                        if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+                        event.preventDefault();
+                        tabMenu.open(event.currentTarget, menuEntries());
+                      }}
+                    >
+                      <Icon size={13} />
+                      <span className="tab-label">{context ? `${name} · ${context}` : name}</span>
+                    </button>
+                    <IconButton icon={X} label={`关闭标签 ${tabTitle(tab)}`} onClick={() => close(tab.id)} />
+                  </div>
+                );
+              })}
+            </div>
+            <IconButton
+              className="tab-plus"
+              icon={Plus}
+              label={activeDatabase && activeDatabase.command !== 'browseTables' ? '新建 SQL 查询' : '新建连接标签'}
+              title={activeDatabase && activeDatabase.command !== 'browseTables' ? `新建查询 (${formatShortcut(['mod', 'T'])})` : `新建连接 (${formatShortcut(['mod', 'N'])})`}
+              onClick={handleTabBarPlus}
+            />
+          </div>
+
+          {(error || request.error) && (
+            <StatusMessage text={error || request.error} onDismiss={() => { setError(''); request.setError(''); }} />
+          )}
+
+          {!current && withOverviewInspection(
+            <Empty
+              tool={tool}
+              onNew={create}
+              recentConnections={emptyRecent}
+              onOpenConnection={summary => open(summary)}
+              onOpenPalette={() => setPaletteOpen(true)}
+            />,
+          )}
+
+          {tabs.map((tab) => (
+            <section key={tab.id} className="work-panel" hidden={tab.id !== active} aria-label={tabTitle(tab)}>
+              {tab.type === 'form' && <ConnectionForm initial={tab.draft} onSaved={(summary) => saved(tab.id, summary)} onCancel={() => close(tab.id)} />}
+              {tab.type === 'connection' && (tab.tool === 'postgres' && tab.database === undefined
+                ? withOverviewInspection(
+                  <PostgresDatabases
+                    key={tab.revision}
+                    summary={tab.summary}
+                    onEdit={() => edit(tab.summary)}
+                    onLoaded={(names, first) => { connected(tab.summary); if (first) autoOpen(tab.summary, names); }}
+                    onOpen={(database) => open(tab.summary, database)}
+                  />,
+                  tab.id === active,
+                )
+                : (
+                  <ConnectionWorkspace
+                    key={tab.revision}
+                    tabId={tab.id}
+                    summary={tab.summary}
+                    database={tab.database}
+                    schema={tab.schema}
+                    object={tab.object}
+                    command={tab.command}
+                    activated={activatedTabs.has(tab.id)}
+                    sidebarInspection={tab.id === active ? sidebarInspection : undefined}
+                    onNavigateSidebar={navigateSidebar}
+                    clearSidebarInspection={() => setSidebarInspection(undefined)}
+                    inspectorVisible={inspectorVisible}
+                    initialInspectorWidth={inspectorWidth}
+                    onInspectorWidthChange={setInspectorWidth}
+                    revealInspector={() => setInspectorVisible(true)}
+                    active={tab.id === active}
+                    ddlRequest={tab.ddlRequest}
+                    onStatusChange={setRuntimeInfo}
+                    onEdit={() => edit(tab.summary)}
+                    onOpenCatalogObject={(item, action, scope) => open(tab.summary, tab.database, item?.schema ?? scope, item, action)}
+                    onDirtyChange={(dirty) => {
+                      if (dirty) dirtyTabs.current.add(tab.id);
+                      else dirtyTabs.current.delete(tab.id);
+                    }}
+                    onBeforeDisconnect={(action) => afterDiscard(dirtyTabs.current.has(tab.id), action)}
+                    onConnected={() => connected(tab.summary)}
+                    onDisconnected={() => setStatus(`已断开 ${tab.summary.name}`)}
+                  />
+                ))}
+            </section>
+          ))}
+        </main>
+      </div>
+
+      <footer className="statusbar">
+        <div className="statusbar-left">
+          {current?.type === 'connection' ? (
+            <>
+              <span>
+                <strong>{current.summary.name}</strong>
+                {(runtimeInfo.database || current.database) && <> · {runtimeInfo.database || current.database}</>}
+                {runtimeInfo.schema && <> / {runtimeInfo.schema}</>}
+              </span>
+              {current.summary.environment === 'production' && <span className="status-pill prod">生产</span>}
+              {runtimeInfo.transaction && <span className="status-pill tx">事务中</span>}
+              {runtimeInfo.lastDurationMs !== undefined && (
+                <span>{runtimeInfo.lastDurationMs} ms{runtimeInfo.lastRows !== undefined ? ` · ${runtimeInfo.lastRows} 行` : ''}</span>
+              )}
+            </>
+          ) : (
+            <span className="status-message" role="status">{status}</span>
+          )}
+        </div>
+        <div className="statusbar-right">
+          <span>
+            <i className={`status-dot ${ready ? 'ready' : error ? 'error' : ''}`} />
+            {ready ? `${summaries.length} 个本地连接` : '本地连接'}
+          </span>
+        </div>
+      </footer>
+
+      {tabMenu.element}
+      {rowMenu.element}
+      <ToastViewport />
+
+      {discardAction && (
+        <Confirm
+          title="丢弃未提交的修改？"
+          text="未保存的 SQL、数据草稿和未提交的事务可能丢失。"
+          confirmLabel="丢弃并继续"
+          onCancel={() => setDiscardAction(undefined)}
+          onConfirm={() => { setDiscardAction(undefined); discardAction(); }}
+        />
+      )}
+      {confirm && (
+        <Confirm
+          title="删除连接"
+          text={`删除「${confirm.name}」及其本地配置？相应的工作区会关闭，未提交的修改会丢弃。`}
+          confirmLabel="删除连接"
+          onConfirm={() => remove(confirm)}
+          onCancel={() => setConfirm(null)}
+        />
+      )}
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        connections={summaries}
+        activeDatabase={activeDatabase && activeDatabase.database ? { summary: activeDatabase.summary, database: activeDatabase.database } : undefined}
+        onOpenConnection={summary => open(summary)}
+        onOpenObject={(summary, db, obj) => open(summary, db, obj.schema, obj)}
+        onNewConnection={create}
+        onNewQuery={activeDatabase && activeDatabase.command !== 'browseTables'
+          ? () => window.dispatchEvent(new CustomEvent('devtools:new-query', { detail: { tabId: activeDatabase.id } }))
+          : undefined}
+        onSwitchTool={switchTool}
+        onToggleNavigation={() => setNavigationVisible(value => !value)}
+        onToggleInspector={() => setInspectorVisible(value => !value)}
+      />
+    </div>
+  );
+}
+
+function ConnectionWorkspace({
+  tabId,
+  summary,
+  database,
+  schema,
+  object,
+  command,
+  activated,
+  inspectorVisible,
+  initialInspectorWidth,
+  onInspectorWidthChange,
+  revealInspector,
+  active,
+  ddlRequest,
+  onStatusChange,
+  onEdit,
+  onConnected,
+  onDisconnected,
+  onDirtyChange,
+  onBeforeDisconnect,
+  onOpenCatalogObject,
+  sidebarInspection,
+  onNavigateSidebar,
+  clearSidebarInspection,
+}: {
+  tabId: string;
+  summary: ConnectionSummary;
+  database?: string;
+  schema?: string;
+  object?: PgTreeObject;
+  command?: WorkspaceCommand;
+  activated: boolean;
+  onEdit: () => void;
+  onConnected: () => void;
+  onDisconnected: () => void;
+  onStatusChange: (info: WorkspaceRuntimeInfo) => void;
+  sidebarInspection?: SidebarInspection;
+  onNavigateSidebar: (schema: string, name: string, kind: PgTreeObject['kind'], identity?: string) => void;
+  clearSidebarInspection: () => void;
+  onOpenCatalogObject: (object?: PgTreeObject, command?: TableCommand, schema?: string) => void;
+  onDirtyChange: (dirty: boolean) => void;
+  onBeforeDisconnect: (action: () => void) => void;
+  inspectorVisible: boolean;
+  initialInspectorWidth: number;
+  onInspectorWidthChange: (width: number) => void;
+  revealInspector: () => void;
+  active: boolean;
+  ddlRequest?: number;
+}) {
+  const [session, setSession] = useState<{ id: string; readOnly: boolean } | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const [working, setWorking] = useState(false);
+  const request = useRequest();
+  const sessionId = useRef<string | null>(null);
+  const mounted = useRef(true);
+  const commands = useContextMenu('连接操作');
+
+  useEffect(() => () => {
+    mounted.current = false;
+    if (sessionId.current && window.desktop) void window.desktop.close(sessionId.current).catch(() => undefined);
+  }, []);
+
+  function connect() {
+    void request.execute(async (id) => {
+      const opened = await bridge().open(summary.id, id, database, object?.schema ?? schema);
+      if (!mounted.current) await bridge().close(opened.id);
+      return opened;
+    }, (opened) => {
+      sessionId.current = opened.id;
+      setSession(opened);
+      onConnected();
+    });
+  }
+
+  useEffect(() => {
+    if (database !== undefined && activated && !session && !request.pending && !request.error) {
+      connect();
+    }
+  }, [database, activated]);
+
+  function disconnect() {
+    if (!session) return;
+    setWorking(true);
+    void bridge().close(session.id).then(() => {
+      sessionId.current = null;
+      setSession(null);
+      onDisconnected();
+    }).catch((reason) => request.setError(errorMessage(reason))).finally(() => setWorking(false));
+  }
+
+  function setWritable() {
+    if (!session) return;
+    setConfirm(false);
+    setWorking(true);
+    void bridge().setWritable(session.id, session.readOnly).then(() => {
+      setSession({ ...session, readOnly: !session.readOnly });
+      toast.info(session.readOnly ? '已启用写入权限' : '已切回只读模式');
+    }).catch((reason) => request.setError(errorMessage(reason))).finally(() => setWorking(false));
+  }
+
+  const compact = summary.tool === 'postgres' && !!session;
+  const production = summary.environment === 'production';
+  const identity = `${summary.name} · ${summary.host}:${summary.port} · ${environments[summary.environment]}`;
+  const connectionTools = compact && (
+    <div className="command-group">
+      {(production || session?.readOnly) && (
+        <Button
+          className="session-mode"
+          disabled={working}
+          onClick={() => session?.readOnly ? setConfirm(true) : setWritable()}
+          title={session?.readOnly ? '启用写入' : '切回只读'}
+        >
+          <LockKeyhole size={12} />{production ? '生产 · ' : ''}{session?.readOnly ? '只读' : '可写'}
+        </Button>
+      )}
+      <IconButton
+        icon={Ellipsis}
+        label="连接操作"
+        title={`连接操作 · ${identity}`}
+        aria-haspopup="menu"
+        onClick={event => commands.open(event.currentTarget, [
+          { label: '编辑连接设置', action: onEdit },
+          { label: '断开当前工作区', action: () => onBeforeDisconnect(disconnect), disabled: working },
+        ])}
+      />
+    </div>
+  );
+
+  return (
+    <>
+      {!compact && (
+        <header className="work-heading">
+          <div><h1>{database ?? summary.name}</h1><p>{identity}</p></div>
+          <div className="controls">
+            {session && (summary.environment === 'production' || session.readOnly) && (
+              <Button disabled={working} onClick={() => session.readOnly ? setConfirm(true) : setWritable()}>
+                <LockKeyhole size={14} />{session.readOnly ? '只读 · 启用写入' : '切回只读'}
+              </Button>
+            )}
+            <IconButton icon={Settings2} label="编辑连接设置" onClick={onEdit} />
+            {session ? (
+              <Button disabled={working} onClick={() => onBeforeDisconnect(disconnect)}><Plug size={14} />断开</Button>
+            ) : request.pending ? (
+              <Button onClick={() => void request.cancel()}><Square size={14} />取消连接</Button>
+            ) : (
+              <Button kind="primary" onClick={connect}><PlugZap size={14} />连接</Button>
+            )}
+          </div>
+        </header>
+      )}
+      {request.error && (
+        <div className="connection-error">
+          <Notice kind="error" inline>{request.error}</Notice>
+        </div>
+      )}
+      {!session && (
+        <div className="workspace-empty">
+          <div className="empty-panel">
+            <div className="empty-header">
+              <Plug size={18} className="empty-tool-icon" />
+              <h1>{request.pending ? '正在连接…' : '连接已断开'}</h1>
+            </div>
+            <p className="empty-desc">{request.pending ? '正在等待服务响应。' : '连接服务后可在此工作区浏览和操作数据。'}</p>
+            {!request.pending && (
+              <div className="controls">
+                <Button kind="primary" onClick={connect}><PlugZap size={14} />{request.error ? '重试连接' : '打开连接'}</Button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {session && summary.tool === 'postgres' && (
+        <PostgresWorkspace
+          tabId={tabId}
+          sessionId={session.id}
+          readOnly={session.readOnly}
+          connectionId={summary.id}
+          database={database}
+          initialSchema={schema}
+          initialObject={object}
+          initialCommand={command}
+          onDirtyChange={onDirtyChange}
+          onStatusChange={onStatusChange}
+          connectionName={summary.name}
+          onOpenCatalogObject={onOpenCatalogObject}
+          visibleDatabases={summary.visibleDatabases}
+          inspectorVisible={inspectorVisible}
+          initialInspectorWidth={initialInspectorWidth}
+          onInspectorWidthChange={onInspectorWidthChange}
+          revealInspector={revealInspector}
+          active={active}
+          ddlRequest={ddlRequest}
+          connectionTools={connectionTools}
+          sidebarInspection={sidebarInspection}
+          onNavigateSidebar={onNavigateSidebar}
+          clearSidebarInspection={clearSidebarInspection}
+        />
+      )}
+      {session && summary.tool === 'redis' && <RedisWorkspace sessionId={session.id} readOnly={session.readOnly} />}
+      {session && summary.tool === 'kafka' && <KafkaWorkspace sessionId={session.id} readOnly={session.readOnly} />}
+      {commands.element}
+      {confirm && (
+        <Confirm
+          title="启用生产写入"
+          text={`此工作区将允许写入「${database ? `${database} · ${summary.name}` : summary.name}」。操作仍受服务端账号权限限制。`}
+          confirmLabel="启用写入"
+          onConfirm={setWritable}
+          onCancel={() => setConfirm(false)}
+        />
+      )}
+    </>
+  );
+}
+
+function PostgresDatabases({ summary, onEdit, onLoaded, onOpen }: {
+  summary: ConnectionSummary;
+  onEdit: () => void;
+  onLoaded: (names: string[], first: boolean) => void;
+  onOpen: (database: string) => void;
+}) {
+  const request = useRequest();
+  const [databases, setDatabases] = useState<string[]>();
+  const [filter, setFilter] = useState('');
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const autoOpened = useRef(false);
+  const shown = databases?.filter((name) => name.toLowerCase().includes(filter.trim().toLowerCase())) ?? [];
+
+  function load() {
+    void request.execute((id) => bridge().listPostgresDatabases(summary.id, id), (names) => {
+      const visible = visibleDatabaseNames(names, summary);
+      setDatabases(visible);
+      onLoaded(visible, !autoOpened.current);
+      autoOpened.current = true;
+    });
+  }
+
+  useEffect(load, [summary.id]);
+
+  return (
+    <>
+      <header className="work-heading">
+        <div>
+          <h1>{summary.name}</h1>
+          <p>{summary.host}:{summary.port} · {environments[summary.environment]}{databases ? ` · ${databases.length} 个数据库` : ''}</p>
+        </div>
+        <div className="controls">
+          {!!shown.length && (
+            <Button kind="primary" onClick={() => onOpen(shown[0])}>
+              <Database size={14} />打开 {shown[0]}
+            </Button>
+          )}
+          <IconButton icon={Settings2} label="编辑连接设置" onClick={onEdit} />
+          {request.pending
+            ? <Button onClick={() => void request.cancel()}><Square size={14} />取消</Button>
+            : <Button onClick={load}><RefreshCw size={14} />{request.error ? '重试连接' : '刷新数据库'}</Button>}
+        </div>
+      </header>
+      <div className="toolbar pg-overview-toolbar">
+        <strong>数据库</strong>
+        <input
+          className="input"
+          aria-label="筛选数据库"
+          placeholder="筛选数据库（↑↓ 选择，回车打开）"
+          value={filter}
+          onChange={(event) => { setFilter(event.target.value); setSelectedIndex(0); }}
+          onKeyDown={event => {
+            if (!shown.length) return;
+            if (event.key === 'ArrowDown') {
+              event.preventDefault();
+              setSelectedIndex(i => Math.min(shown.length - 1, i + 1));
+            } else if (event.key === 'ArrowUp') {
+              event.preventDefault();
+              setSelectedIndex(i => Math.max(0, i - 1));
+            } else if (event.key === 'Enter') {
+              event.preventDefault();
+              onOpen(shown[selectedIndex] ?? shown[0]);
+            }
+          }}
+        />
+      </div>
+      {request.error && (
+        <div className="connection-error">
+          <Notice kind="error" inline>{request.error}</Notice>
+        </div>
+      )}
+      <div className="scroll pg-overview" aria-label="数据库列表" aria-busy={request.pending}>
+        {request.pending && <Skeleton rows={5} />}
+        {!request.pending && !request.error && shown.length === 0 && (
+          <p className="placeholder">{databases?.length ? '没有匹配的数据库。' : '此账号没有可打开的数据库。'}</p>
+        )}
+        {!!shown.length && (
+          <ul className="pg-overview-list">
+            {shown.map((database, idx) => (
+              <li key={database} className={idx === selectedIndex ? 'is-focused' : undefined}>
+                <button type="button" onClick={() => onOpen(database)}>
+                  <Database size={15} aria-hidden />
+                  <span>{database}</span>
+                  <ArrowUpRight size={14} aria-hidden />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </>
+  );
+}

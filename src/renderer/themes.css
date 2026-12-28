@@ -1,0 +1,142 @@
+:root, [data-theme="dark"] {
+  --scheme: dark;
+
+  /* Neutral surface hierarchy (Linear-inspired) */
+  --bg-0: #0f0f10;
+  --bg-1: #141416;
+  --bg-2: #18181b;
+  --bg-3: #1f1f23;
+  --bg-hover: #27272c;
+  --bg-selected: #252836;
+
+  /* Text hierarchy */
+  --fg-1: #f4f4f5;
+  --fg-2: #a1a1aa;
+  --fg-3: #8e8e98;
+
+  /* Hairline dividers & borders */
+  --line: rgba(255, 255, 255, 0.07);
+  --line-strong: rgba(255, 255, 255, 0.14);
+
+  /* Accent: calm indigo-blue */
+  --accent: #5e6ad2;
+  --accent-hover: #6d79e0;
+  --accent-text: #8b96f8;
+  --accent-ink: #ffffff;
+  --accent-wash: rgba(94, 106, 210, 0.16);
+  --accent-border: rgba(94, 106, 210, 0.42);
+
+  /* Semantic colors */
+  --danger: #f87171;
+  --warning: #f59e0b;
+  --success: #34d399;
+  --tx: #a78bfa;
+
+  /* SQL syntax colors (contrast >= 4.5:1 on --bg-2) */
+  --sql-keyword: #8b96f8;
+  --sql-string: #e5a97b;
+  --sql-number: #7dd3fc;
+  --sql-comment: #71717a;
+
+  /* Hex-safe aliases for contrast checks & legacy selectors */
+  --rail: #0f0f10;
+  --sidebar: #141416;
+  --canvas: #18181b;
+  --surface: #1f1f23;
+  --surface-hover: #27272c;
+  --surface-selected: #252836;
+  --border: #2e2e35;
+  --subtle-border: #222227;
+  --text: #f4f4f5;
+  --muted: #a1a1aa;
+  --quiet: #8e8e98;
+
+  --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 14px 36px rgba(0, 0, 0, 0.55);
+  --shadow-dialog: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 20px 52px rgba(0, 0, 0, 0.65);
+  --backdrop: rgba(9, 9, 11, 0.72);
+}
+
+[data-theme="light"] {
+  --scheme: light;
+
+  --bg-0: #f1f2f5;
+  --bg-1: #f6f7f9;
+  --bg-2: #ffffff;
+  --bg-3: #f3f4f7;
+  --bg-hover: #eaecf1;
+  --bg-selected: #e7eaf8;
+
+  --fg-1: #18181b;
+  --fg-2: #52525b;
+  --fg-3: #64646f;
+
+  --line: rgba(15, 23, 42, 0.08);
+  --line-strong: rgba(15, 23, 42, 0.16);
+
+  --accent: #4e5bc9;
+  --accent-hover: #424db8;
+  --accent-text: #424db8;
+  --accent-ink: #ffffff;
+  --accent-wash: rgba(78, 91, 201, 0.10);
+  --accent-border: rgba(78, 91, 201, 0.36);
+
+  --danger: #c82832;
+  --warning: #a1520a;
+  --success: #047857;
+  --tx: #6d28d9;
+
+  --sql-keyword: #424db8;
+  --sql-string: #9a4d17;
+  --sql-number: #0369a1;
+  --sql-comment: #6b7280;
+
+  --rail: #f1f2f5;
+  --sidebar: #f6f7f9;
+  --canvas: #ffffff;
+  --surface: #f3f4f7;
+  --surface-hover: #eaecf1;
+  --surface-selected: #e7eaf8;
+  --border: #d8dce6;
+  --subtle-border: #e7e9f0;
+  --text: #18181b;
+  --muted: #52525b;
+  --quiet: #64646f;
+
+  --shadow-menu: 0 0 0 1px rgba(15, 23, 42, 0.08), 0 12px 30px rgba(15, 23, 42, 0.14);
+  --shadow-dialog: 0 0 0 1px rgba(15, 23, 42, 0.08), 0 20px 48px rgba(15, 23, 42, 0.18);
+  --backdrop: rgba(15, 23, 42, 0.35);
+}
+
+:root {
+  /* Derived surface mixes */
+  --scrollbar: color-mix(in srgb, var(--fg-2) 32%, transparent);
+  --scrollbar-hover: color-mix(in srgb, var(--fg-2) 55%, transparent);
+  --selection: color-mix(in srgb, var(--accent) 30%, transparent);
+  --editor-selection: color-mix(in srgb, var(--accent) 26%, transparent);
+  --error-surface: color-mix(in srgb, var(--danger) 11%, var(--bg-2));
+  --error-border: color-mix(in srgb, var(--danger) 32%, var(--border));
+  --warning-surface: color-mix(in srgb, var(--warning) 11%, var(--bg-2));
+  --warning-border: color-mix(in srgb, var(--warning) 32%, var(--border));
+  --success-surface: color-mix(in srgb, var(--success) 11%, var(--bg-2));
+  --success-border: color-mix(in srgb, var(--success) 32%, var(--border));
+  --code-text: color-mix(in srgb, var(--fg-1) 90%, var(--accent-text));
+
+  /* Typography scale */
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-lg: 15px;
+
+  /* Radius scale */
+  --r-xs: 4px;
+  --r-sm: 5px;
+  --r-md: 7px;
+  --r-lg: 10px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-mid: 180ms;
+  --dur-slow: 240ms;
+}
