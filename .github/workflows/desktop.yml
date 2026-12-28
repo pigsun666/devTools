@@ -40,7 +40,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-2022
+          # Unsigned packages use the same cross-platform NSIS script as local builds.
+          - os: ${{ inputs.sign && 'windows-2022' || 'ubuntu-latest' }}
             arch: x64
           - os: macos-15-intel
             arch: x64
@@ -86,18 +87,15 @@ jobs:
           $path = Join-Path $env:RUNNER_TEMP 'devtools-signing.pfx'
           [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:CERTIFICATE))
           "WINDOWS_CERTIFICATE_FILE=$path" >> $env:GITHUB_ENV
-      - if: runner.os == 'Windows' && !inputs.sign
-        name: Build the per-user Windows installer
-        shell: pwsh
+      - if: runner.os == 'Linux'
+        name: Install NSIS
         run: |
-          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
-          if (-not (Test-Path $compiler)) {
-            choco install nsis --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { throw 'Could not install NSIS' }
-          }
-          $env:MAKENSIS = $compiler
-          npm run make:win
-      - if: runner.os != 'Windows' || inputs.sign
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nsis
+      - if: runner.os == 'Linux'
+        name: Build Windows x64 installer
+        run: npm run make:win
+      - if: runner.os != 'Linux'
         run: npm run make -- --arch=${{ matrix.arch }}
         env:
           DEVTOOLS_SIGN_RELEASE: ${{ inputs.sign && '1' || '0' }}
@@ -116,8 +114,29 @@ jobs:
           trap 'hdiutil detach "$RUNNER_TEMP/devtools-dmg"' EXIT
           ditto "$RUNNER_TEMP/devtools-dmg/DevTools Workbench.app" "$RUNNER_TEMP/DevTools Workbench.app"
           DEVTOOLS_APP_EXECUTABLE="$RUNNER_TEMP/DevTools Workbench.app/Contents/MacOS/DevTools Workbench" node scripts/desktop-smoke.mjs
-      - if: runner.os == 'Windows'
-        name: Smoke test the installed Windows app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: devtools-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            out/make/**/*.dmg
+            out/make/**/*Setup*.exe
+          if-no-files-found: error
+
+  windows-smoke:
+    needs: desktop
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: actions/download-artifact@v4
+        with:
+          name: devtools-${{ inputs.sign && 'windows-2022' || 'ubuntu-latest' }}-x64
+          path: out/make
+      - name: Smoke test the installed Windows app
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -139,17 +158,13 @@ jobs:
             $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
             if ($uninstall.ExitCode -ne 0 -or (Test-Path $exe.FullName)) { throw 'Uninstall failed' }
           }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: devtools-${{ matrix.os }}-${{ matrix.arch }}
-          path: |
-            out/make/**/*.dmg
-            out/make/**/*Setup*.exe
-          if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-    needs: [integration, desktop]
+    if: >-
+      github.event_name == 'push' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+      (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[retry-release]')))
+    needs: [integration, desktop, windows-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -157,6 +172,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: devtools-*
@@ -165,12 +181,18 @@ jobs:
       - name: Check release contents and publish the tagged version
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$TAG" == "v$version" ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          TAG="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "$TAG" ]]
+          else
+            # Retry a failed release without moving the tag or changing application sources.
+            git diff --exit-code "refs/tags/$TAG" HEAD -- . ':(exclude).github/workflows/**' ':(exclude)README.md'
+          fi
           notes="releases/$TAG.md"
           test -s "$notes"
           mkdir publish

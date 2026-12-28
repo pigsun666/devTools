@@ -101,3 +101,5 @@ docker compose -f compose.test.yml down -v
 - Windows 原生 `npm run make` 使用 Squirrel。签名构建可手动运行 [Desktop installers](https://github.com/pigsun666/devTools/actions/workflows/desktop.yml)，选择签名选项并事先配置各平台签名凭据。手动构建仅上传工作流产物。
 
 按版本发布时，同步更新 `package.json` 和 `package-lock.json` 中的版本，在 `releases/v版本号.md` 写入发行说明。提交后将匹配的 `v主版本.次版本.修订号` 标签推送到 GitHub。工作流在集成测试和三平台安装验证通过后，将三个安装包和 `SHA256SUMS.txt` 发布到对应的 GitHub Release。安装包不进入源码历史。
+
+如果标签构建因工作流错误而失败，可修复工作流，并在推送到 `main` 的提交说明中加入 `[retry-release]`。重试会检查当前版本标签，除工作流和 README 外，所有文件都必须与标签相同。流程不会移动标签或覆盖已发布版本。
