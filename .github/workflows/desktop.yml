@@ -110,12 +110,16 @@ jobs:
           APPLE_ID: ${{ inputs.sign && secrets.APPLE_ID || '' }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ inputs.sign && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ inputs.sign && secrets.APPLE_TEAM_ID || '' }}
+      - if: matrix.os == 'macos-15-intel' && matrix.arch == 'arm64'
+        name: Package an Intel launcher for the same ARM64 application code
+        run: node_modules/.bin/electron-forge package --arch=x64
       - if: runner.os == 'macOS'
-        name: Smoke test the app copied from its installer
+        name: Verify the Mac disk image, version and binary architecture
         timeout-minutes: 5
         shell: bash
         run: |
           set -euo pipefail
+          trap 'echo "::error::Mac installer check failed at line $LINENO"' ERR
           dmg="$(find out/make -name '*.dmg' -print -quit)"
           hdiutil verify "$dmg"
           mkdir -p "$RUNNER_TEMP/devtools-dmg"
@@ -126,20 +130,31 @@ jobs:
           exe="$bundle/Contents/MacOS/DevTools Workbench"
           version=$(node -p "require('./package.json').version")
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Contents/Info.plist")" = "$version"
-          if [[ "${{ matrix.arch }}" == arm64 && "$(uname -m)" == x86_64 ]]; then
-            echo 'Cross-built ARM64 package. Verify all launchers and test its ASAR in the same Electron version on Intel.'
+          if [[ "${{ matrix.arch }}" == arm64 ]]; then
             codesign --verify --deep --strict "$bundle"
             for binary in "$exe" "$bundle/Contents/Frameworks/Electron Framework.framework/Electron Framework" "$bundle"/Contents/Frameworks/*Helper*.app/Contents/MacOS/*; do
               lipo "$binary" -verify_arch arm64
             done
-            export HOST_ELECTRON="$(node -p 'require("electron")')"
-            export DMG_ASAR="$bundle/Contents/Resources/app.asar"
-            exe="$RUNNER_TEMP/check-arm64-app"
-            printf '%s\n' '#!/bin/bash' 'exec "$HOST_ELECTRON" "$@" "$DMG_ASAR"' > "$exe"
-            chmod +x "$exe"
+          else
+            lipo "$exe" -verify_arch x86_64
+          fi
+      - if: runner.os == 'macOS'
+        name: Smoke test the installed application code
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Mac desktop test failed at line $LINENO"' ERR
+          bundle="$RUNNER_TEMP/DevTools Workbench.app"
+          if [[ "${{ matrix.arch }}" == arm64 && "$(uname -m)" == x86_64 ]]; then
+            # The CPU-specific Electron shell differs. Test the exact same app.asar
+            # with a packaged Intel launcher, including its application identity.
+            host="$PWD/out/DevTools Workbench-darwin-x64/DevTools Workbench.app"
+            cmp "$bundle/Contents/Resources/app.asar" "$host/Contents/Resources/app.asar"
+            bundle="$host"
             echo 'arm64 built on x86_64' > out/make/ARM64-CROSS-BUILD.txt
           fi
-          DEVTOOLS_APP_EXECUTABLE="$exe" node scripts/desktop-smoke.mjs
+          DEVTOOLS_APP_EXECUTABLE="$bundle/Contents/MacOS/DevTools Workbench" node scripts/desktop-smoke.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: devtools-${{ matrix.os }}-${{ matrix.arch }}
