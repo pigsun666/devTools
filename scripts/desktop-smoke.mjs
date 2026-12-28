@@ -572,8 +572,17 @@ try {
     await exportWizard.getByRole('heading', { name: '导出向导' }).waitFor();
     await exportWizard.getByRole('button', { name: '下一步' }).click();
     await exportWizard.getByText('4 / 4 列', { exact: true }).waitFor();
-    await reopened.getByRole('button', { name: `关闭标签 导出 CSV · ${catalogTable}`, exact: true }).click();
-    await reopened.getByRole('button', { name: `导出 CSV · ${catalogTable}`, exact: true }).waitFor({ state: 'hidden' });
+    const workspaceDiscard = reopened.getByRole('dialog', { name: '丢弃未提交的修改？' });
+    async function finishClosing(tab) {
+      await Promise.race([tab.waitFor({ state: 'hidden' }), workspaceDiscard.waitFor()]);
+      if (await workspaceDiscard.isVisible()) {
+        await workspaceDiscard.getByRole('button', { name: '丢弃并继续' }).click();
+      }
+      await tab.waitFor({ state: 'hidden' });
+    }
+    const exportTab = reopened.getByRole('button', { name: `导出 CSV · ${catalogTable}`, exact: true });
+    await reopened.keyboard.press('ControlOrMeta+w');
+    await finishClosing(exportTab);
     await reopened.getByRole('button', { name: `${catalogTable} · devtools`, exact: true }).click();
     await reopened.getByRole('button', { name: '对象', exact: true }).click();
     await reopened.getByRole('region', { name: '数据库对象' }).getByRole('button', { name: '新建表', exact: true }).click();
@@ -604,7 +613,8 @@ try {
     await queryMenu.getByRole('menuitem', { name: '关闭所有标签' }).click();
     await queryDiscard.getByRole('button', { name: '关闭标签' }).click();
     assert.equal(await queryTabs.count(), 1);
-    assert.equal((await editorText()).trim(), '');
+    await editor.locator('.cm-placeholder').waitFor();
+    assert.equal(await runSql.isDisabled(), true);
 
     const workTabs = reopened.locator('.tabs .tab-name');
     const workMenu = reopened.getByRole('menu', { name: '标签操作' });
@@ -622,7 +632,6 @@ try {
     assert.equal(await workTabs.count(), countBeforeRight - 1);
     await workTabs.last().click({ button: 'right' });
     await workMenu.getByRole('menuitem', { name: '关闭左侧标签' }).click();
-    const workspaceDiscard = reopened.getByRole('dialog', { name: '丢弃未提交的修改？' });
     await workspaceDiscard.getByRole('button', { name: '取消' }).click();
     assert.ok(await workTabs.count() > 1);
     await workTabs.last().click({ button: 'right' });
@@ -631,7 +640,7 @@ try {
     assert.equal(await workTabs.count(), 1);
     await workTabs.last().click({ button: 'right' });
     await workMenu.getByRole('menuitem', { name: '关闭所有标签' }).click();
-    await workTabs.last().waitFor({ state: 'hidden' });
+    await finishClosing(workTabs.last());
   }
   const exportPath = join(profile, 'postgres-connections.json');
   await application.evaluate(({ dialog }, filePath) => {
