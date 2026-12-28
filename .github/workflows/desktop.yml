@@ -47,7 +47,7 @@ jobs:
       max-parallel: 2
       matrix:
         include:
-          - os: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && contains(github.event.head_commit.message, '[retry-release]') && contains(github.event.head_commit.message, '[cross-arm64]') && 'macos-15-intel' || 'macos-15' }}
+          - os: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[cross-arm64]') && 'macos-15-intel' || 'macos-15' }}
             arch: arm64
           # Unsigned packages use the same cross-platform NSIS script as local builds.
           - os: ${{ inputs.sign && 'windows-2022' || 'ubuntu-latest' }}
@@ -254,6 +254,14 @@ jobs:
             $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
             if ($uninstall.ExitCode -ne 0 -or (Test-Path $exe.FullName)) { throw 'Uninstall failed' }
           }
+      - name: Verify Windows directory selection, reinstall and uninstall
+        if: ${{ !inputs.sign }}
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem out/make -Filter '*-Setup-x64.exe' -Recurse | Select-Object -First 1
+          if (-not $setup) { throw 'Missing NSIS installer' }
+          ./scripts/windows-directory-smoke.ps1 -SetupPath $setup.FullName
 
   release:
     if: >-

@@ -16,13 +16,15 @@
 
 Mac 用户可从苹果菜单打开「关于本机」，查看「芯片」或「处理器」。Windows 用户可在「设置 → 系统 → 系统信息」查看系统类型。
 
-**首次安装前请注意**，v0.2.14 未使用 Windows 发布者证书签名，也未经 Apple 公证，系统可能提示无法验证开发者。请从本仓库下载并核对下方的校验值。如果文件来源不明、校验值不同，或设备策略禁止安装，请停止安装。
+**首次安装前请注意**，v0.2.15 未使用 Windows 发布者证书签名，也未经 Apple 公证，系统可能提示无法验证开发者。请从本仓库下载并核对下方的校验值。如果文件来源不明、校验值不同，或设备策略禁止安装，请停止安装。
 
 ### Windows
 
-1. 双击下载的 `.exe`，按提示完成安装。程序默认装在当前用户的 `%LOCALAPPDATA%\Programs\DevTools Workbench`。
-2. 从开始菜单或桌面打开 **DevTools Workbench**。
-3. 如需卸载，在「设置 → 应用」中找到 **DevTools Workbench**，选择「卸载」。卸载会保留此账号的连接配置。
+1. 双击下载的 `.exe`，在欢迎页点击「下一步」。
+2. 从 v0.2.15 起，安装向导会显示安装目录。可以保留默认值 `%LOCALAPPDATA%\Programs\DevTools Workbench`（通常在 C 盘），也可以点击「浏览」或直接输入其他路径，例如 `D:\Apps\DevTools Workbench`。首次安装请选择当前用户可写的空文件夹，或指定一个尚未创建的专用文件夹。
+3. 确认路径后点击「安装」。安装完成后，从开始菜单或桌面打开 **DevTools Workbench**。
+
+**升级或换盘**　先退出程序。覆盖升级会沿用上次的安装位置。如需换盘，在「设置 → 应用」中卸载旧版，再运行新版安装包选择新目录。卸载会保留当前系统账号的连接配置。更换安装目录只移动程序文件，用户配置仍保存在原系统账号下。
 
 ### macOS
 
@@ -37,13 +39,13 @@ Mac 用户可从苹果菜单打开「关于本机」，查看「芯片」或「�
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash -Algorithm SHA256 '.\DevTools-Workbench-0.2.14-Setup-x64.exe' | Select-Object -ExpandProperty Hash
+Get-FileHash -Algorithm SHA256 '.\DevTools-Workbench-0.2.15-Setup-x64.exe' | Select-Object -ExpandProperty Hash
 ```
 
 **macOS 终端**
 
 ```sh
-shasum -a 256 DevTools-Workbench-0.2.14-macOS-arm64.dmg
+shasum -a 256 DevTools-Workbench-0.2.15-macOS-arm64.dmg
 ```
 
 ### 升级与数据
@@ -114,4 +116,4 @@ docker compose -f compose.test.yml down -v
 
 若相同源码的三个安装包已由本仓库的主分支或对应版本标签构建，可在重试提交中同时加入 `[reuse-installers]`。工作流只复用来源可核对、尚未过期的安装包，重新运行集成测试和 Windows 安装、启动、卸载验证。若有安装包缺失，去掉此标记重新构建。
 
-如果 GitHub 的 Apple 芯片构建机持续无可用容量，可以在重试提交中使用 `[retry-release] [cross-arm64]`。工作流会在 Intel Mac 上交叉构建 ARM64 磁盘映像，检查应用和辅助程序的架构、签名完整性，再使用同版本的 Intel Electron 运行包内程序。发布页会注明该版本未经 Apple 芯片原生启动测试。正常标签发布仍使用原生构建机。
+如果 GitHub 的 Apple 芯片构建机持续无可用容量，可以在版本提交或重试提交中加入 `[cross-arm64]`。工作流会在 Intel Mac 上交叉构建 ARM64 磁盘映像，检查应用和辅助程序的架构、签名完整性，再与同版本 Intel 包中的应用代码逐字节比对，并运行桌面测试。发布页会注明该版本未经 Apple 芯片原生启动测试。默认使用原生构建机。
