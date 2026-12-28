@@ -42,15 +42,18 @@ jobs:
       contains(github.event.head_commit.message, '[reuse-installers]'))
     strategy:
       fail-fast: false
+      # Start the scarce Apple Silicon runner first. Limit competing macOS
+      # requests while Windows is being built on Linux.
+      max-parallel: 2
       matrix:
         include:
+          - os: macos-15
+            arch: arm64
           # Unsigned packages use the same cross-platform NSIS script as local builds.
           - os: ${{ inputs.sign && 'windows-2022' || 'ubuntu-latest' }}
             arch: x64
           - os: macos-15-intel
             arch: x64
-          - os: macos-26
-            arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -137,7 +140,7 @@ jobs:
       contents: read
     strategy:
       matrix:
-        artifact: [devtools-ubuntu-latest-x64, devtools-macos-15-intel-x64, devtools-macos-26-arm64]
+        artifact: [devtools-ubuntu-latest-x64, devtools-macos-15-intel-x64, devtools-macos-15-arm64]
     steps:
       - uses: actions/checkout@v4
         with:
