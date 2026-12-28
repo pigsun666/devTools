@@ -36,6 +36,10 @@ jobs:
         run: docker compose -f compose.test.yml down -v
 
   desktop:
+    if: >-
+      !(github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      contains(github.event.head_commit.message, '[retry-release]') &&
+      contains(github.event.head_commit.message, '[reuse-installers]'))
     strategy:
       fail-fast: false
       matrix:
@@ -122,8 +126,60 @@ jobs:
             out/make/**/*Setup*.exe
           if-no-files-found: error
 
+  reuse:
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      contains(github.event.head_commit.message, '[retry-release]') &&
+      contains(github.event.head_commit.message, '[reuse-installers]')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      matrix:
+        artifact: [devtools-ubuntu-latest-x64, devtools-macos-15-intel-x64, devtools-macos-15-arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Recover an installer built from the same sources by this repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          tag="v$(node -p "require('./package.json').version")"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git diff --quiet "refs/tags/$tag" HEAD -- . ':(exclude).github/workflows/**' ':(exclude)README.md'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$ARTIFACT&per_page=50" \
+            --jq '.artifacts[] | select(.expired == false) | .workflow_run.id' > candidates
+          while read -r run; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > source.json
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg tag "$tag" '
+              .event == "push" and .head_repository.full_name == $repo and
+              .path == ".github/workflows/desktop.yml" and
+              (.head_branch == "main" or .head_branch == $tag)' source.json >/dev/null || continue
+            sha=$(jq -r .head_sha source.json)
+            git merge-base --is-ancestor "$sha" HEAD || continue
+            git diff --quiet "$sha" HEAD -- . ':(exclude).github/workflows/**' ':(exclude)README.md' || continue
+            echo "Using $ARTIFACT from run $run at $sha"
+            gh run download "$run" --name "$ARTIFACT" --dir recovered
+            exit 0
+          done < candidates
+          echo "::error::No matching installer for $tag. Retry with a fresh build."
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: recovered/
+          if-no-files-found: error
+
   windows-smoke:
-    needs: desktop
+    needs: [desktop, reuse]
+    if: >-
+      !cancelled() && (needs.desktop.result == 'success' || needs.reuse.result == 'success')
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -140,6 +196,8 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          trap { Write-Output "::error::Windows installer check failed at line $($_.InvocationInfo.ScriptLineNumber) - $($_.Exception.Message)"; exit 1 }
           $setup = Get-ChildItem out/make -Filter '*Setup*.exe' -Recurse | Select-Object -First 1
           if (-not $setup) { throw 'Missing Windows setup executable' }
           $squirrel = $setup.Name -eq 'DevTools-Workbench-Setup-x64.exe'
@@ -161,10 +219,11 @@ jobs:
 
   release:
     if: >-
+      !cancelled() && needs.integration.result == 'success' && needs.windows-smoke.result == 'success' &&
       github.event_name == 'push' &&
       (startsWith(github.ref, 'refs/tags/v') ||
       (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[retry-release]')))
-    needs: [integration, desktop, windows-smoke]
+    needs: [integration, windows-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
