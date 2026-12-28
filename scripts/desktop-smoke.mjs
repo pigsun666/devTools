@@ -157,8 +157,10 @@ try {
     await reopened.getByRole('textbox', { name: 'SQL 编辑器' }).fill('SELECT current_database() AS database');
     assert.equal(await reopened.locator('.work-panel:visible .work-heading').count(), 0);
     const sqlTools = reopened.getByRole('group', { name: 'SQL 工具栏', exact: true });
-    assert.equal(await sqlTools.getByRole('button', { name: '运行 SQL' }).getAttribute('title'), '运行 SQL');
-    assert.equal(await sqlTools.getByRole('button', { name: '运行 SQL' }).textContent(), '');
+    const runButton = sqlTools.getByRole('button', { name: '运行 SQL', exact: true });
+    const shortcut = process.platform === 'darwin' ? '⌘ ↵' : 'Ctrl+Enter';
+    assert.equal(await runButton.getAttribute('title'), `运行 SQL (${shortcut})`);
+    assert.equal(await runButton.textContent(), '运行');
     await reopened.getByRole('button', { name: '连接操作' }).click();
     const connectionMenu = reopened.getByRole('menu', { name: '连接操作' });
     await connectionMenu.getByRole('menuitem', { name: '断开当前工作区' }).waitFor();
@@ -175,6 +177,7 @@ try {
     await reopened.getByRole('button', { name: `devtools · ${name}`, exact: true }).click();
     await reopened.getByRole('cell', { name: 'devtools', exact: true }).waitFor();
     const editor = reopened.getByRole('textbox', { name: 'SQL 编辑器' });
+    const editorText = () => editor.innerText();
     const runSql = reopened.getByRole('button', { name: '运行 SQL', exact: true });
     await editor.fill(`CREATE SCHEMA "${scope}"`);
     await runSql.click();
@@ -195,7 +198,7 @@ try {
       await reopened.screenshot({ path: process.env.DEVTOOLS_THEME_SCREENSHOT });
       await reopened.keyboard.press('Escape');
     }
-    assert.equal(await editor.inputValue(), `SELECT * FROM ${scopeTable}`);
+    assert.equal(await editorText(), `SELECT * FROM ${scopeTable}`);
     if (process.env.DEVTOOLS_SCOPE_SCREENSHOT) await reopened.screenshot({ path: process.env.DEVTOOLS_SCOPE_SCREENSHOT });
     await editor.fill(`UPDATE ${scopeTable} SET marker = 'Unexpected write'`);
     await runSql.click();
@@ -221,16 +224,16 @@ try {
     assert.equal(await resolved.count(), 0);
     await execute(`DROP TABLE public.${scopeTable}, "${otherScope}".${scopeTable}`, /DROP.*0 行/);
     await execute(`DROP SCHEMA "${otherScope}"`, /DROP.*0 行/);
-    const completion = reopened.getByRole('listbox', { name: 'SQL 自动补全' });
+    const completion = reopened.locator('.cm-tooltip-autocomplete [role="listbox"]');
     await editor.fill(`SELECT * FROM "${scope}".${scopeTable.slice(0, -3)}`);
+    await editor.press('Control+Space');
     await completion.getByRole('option', { name: new RegExp(scopeTable) }).waitFor();
     if (process.env.DEVTOOLS_COMPLETION_SCREENSHOT) {
       await reopened.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       await reopened.screenshot({ path: process.env.DEVTOOLS_COMPLETION_SCREENSHOT });
     }
-    await editor.press('ArrowDown');
-    await editor.press('Enter');
-    assert.equal(await editor.inputValue(), `SELECT * FROM "${scope}"."${scopeTable}"`);
+    await completion.getByRole('option', { name: new RegExp(scopeTable) }).first().click();
+    assert.equal(await editorText(), `SELECT * FROM "${scope}"."${scopeTable}"`);
     await runSql.click();
     await reopened.getByRole('cell', { name: 'Scoped match', exact: true }).waitFor();
     const queryDatabase = reopened.getByRole('combobox', { name: '查询数据库', exact: true });
@@ -239,7 +242,8 @@ try {
     await reopened.waitForFunction(value => document.querySelector('select[aria-label="查询 Schema"]').value === value, scope);
     const draft = `select 'ignored';\nselect * from ${scopeTable}`;
     await editor.fill(draft);
-    await editor.evaluate((input, start) => input.setSelectionRange(start, input.value.length), draft.indexOf('\n') + 1);
+    await editor.press('End');
+    await editor.press('Shift+Home');
     const editorMenu = reopened.getByRole('menu', { name: 'SQL 编辑器操作' });
     await editor.dispatchEvent('contextmenu', { clientX: 410, clientY: 180, button: 2 });
     await editorMenu.getByRole('menuitem', { name: '运行所选 SQL' }).click();
@@ -247,10 +251,11 @@ try {
     assert.equal(await reopened.getByRole('cell', { name: 'ignored', exact: true }).count(), 0);
     await editor.dispatchEvent('contextmenu', { clientX: 410, clientY: 180, button: 2 });
     await editorMenu.getByRole('menuitem', { name: '格式化所选 SQL' }).click();
-    await reopened.waitForFunction(() => document.querySelector('.pg-query:not([hidden]) textarea').value.includes('SELECT'));
-    assert.match(await editor.inputValue(), /^select 'ignored';/);
+    await editor.getByText('SELECT', { exact: true }).first().waitFor();
+    assert.match(await editorText(), /^select 'ignored';/);
     await editor.fill(`SELECT t.ma FROM ${scopeTable} AS t`);
-    await editor.evaluate(input => input.setSelectionRange(11, 11));
+    await editor.press('Home');
+    for (let i = 0; i < 11; i++) await editor.press('ArrowRight');
     await editor.press('r');
     await completion.getByRole('option', { name: /marker text/ }).waitFor();
     if (process.env.DEVTOOLS_COMPLETION_SCREENSHOT) {
@@ -261,10 +266,10 @@ try {
     await editor.fill('SELECT current_datab');
     await completion.getByRole('option', { name: /current_database.*pg_catalog/ }).waitFor();
     await editor.press('Escape');
-    const beforeSwitch = await editor.inputValue();
+    const beforeSwitch = await editorText();
     await queryDatabase.selectOption('postgres');
     await reopened.waitForFunction(() => document.querySelector('.pg-query:not([hidden]) select[aria-label="查询数据库"]').value === 'postgres');
-    assert.equal(await editor.inputValue(), beforeSwitch);
+    assert.equal(await editorText(), beforeSwitch);
     await editor.fill('SELECT current_database() AS switched_database');
     await runSql.click();
     await reopened.getByRole('cell', { name: 'postgres', exact: true }).waitFor();
@@ -276,7 +281,7 @@ try {
     await editor.fill(`INSERT INTO public.${catalogTable} (id, label, day) VALUES (1, 'Sample row', '2026-01-04'), (2, 'Other row', NULL)`);
     await reopened.getByRole('button', { name: '运行 SQL', exact: true }).click();
     await reopened.getByText(/INSERT.*2 行/).waitFor();
-    await reopened.getByRole('button', { name: '保存查询', exact: true }).click();
+    await sqlTools.getByRole('button', { name: /^保存查询 \((⌘ S|Ctrl\+S)\)$/ }).click();
     await reopened.getByLabel('查询名称').fill('Smoke saved query');
     await reopened.getByRole('button', { name: '保存到本机' }).click();
     await reopened.waitForFunction(async (id) =>
@@ -567,7 +572,7 @@ try {
     await exportWizard.getByRole('heading', { name: '导出向导' }).waitFor();
     await exportWizard.getByRole('button', { name: '下一步' }).click();
     await exportWizard.getByText('4 / 4 列', { exact: true }).waitFor();
-    await reopened.keyboard.press('ControlOrMeta+w');
+    await reopened.getByRole('button', { name: `关闭标签 导出 CSV · ${catalogTable}`, exact: true }).click();
     await reopened.getByRole('button', { name: `导出 CSV · ${catalogTable}`, exact: true }).waitFor({ state: 'hidden' });
     await reopened.getByRole('button', { name: `${catalogTable} · devtools`, exact: true }).click();
     await reopened.getByRole('button', { name: '对象', exact: true }).click();
@@ -599,7 +604,7 @@ try {
     await queryMenu.getByRole('menuitem', { name: '关闭所有标签' }).click();
     await queryDiscard.getByRole('button', { name: '关闭标签' }).click();
     assert.equal(await queryTabs.count(), 1);
-    assert.equal(await reopened.getByRole('textbox', { name: 'SQL 编辑器' }).inputValue(), '');
+    assert.equal((await editorText()).trim(), '');
 
     const workTabs = reopened.locator('.tabs .tab-name');
     const workMenu = reopened.getByRole('menu', { name: '标签操作' });

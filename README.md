@@ -16,7 +16,7 @@
 
 Mac 用户可从苹果菜单打开「关于本机」，查看「芯片」或「处理器」。Windows 用户可在「设置 → 系统 → 系统信息」查看系统类型。
 
-**首次安装前请注意**，v0.2.13 未使用 Windows 发布者证书签名，也未经 Apple 公证，系统可能提示无法验证开发者。请从本仓库下载并核对下方的校验值。如果文件来源不明、校验值不同，或设备策略禁止安装，请停止安装。
+**首次安装前请注意**，v0.2.14 未使用 Windows 发布者证书签名，也未经 Apple 公证，系统可能提示无法验证开发者。请从本仓库下载并核对下方的校验值。如果文件来源不明、校验值不同，或设备策略禁止安装，请停止安装。
 
 ### Windows
 
@@ -37,13 +37,13 @@ Mac 用户可从苹果菜单打开「关于本机」，查看「芯片」或「�
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash -Algorithm SHA256 '.\DevTools-Workbench-0.2.13-Setup-x64.exe' | Select-Object -ExpandProperty Hash
+Get-FileHash -Algorithm SHA256 '.\DevTools-Workbench-0.2.14-Setup-x64.exe' | Select-Object -ExpandProperty Hash
 ```
 
 **macOS 终端**
 
 ```sh
-shasum -a 256 DevTools-Workbench-0.2.13-macOS-arm64.dmg
+shasum -a 256 DevTools-Workbench-0.2.14-macOS-arm64.dmg
 ```
 
 ### 升级与数据
@@ -65,6 +65,14 @@ shasum -a 256 DevTools-Workbench-0.2.13-macOS-arm64.dmg
 | Kafka | 查看 Topic、浏览消息和消费积压。浏览使用独立的 `devtools-browse-` 消费组，启用 ACL 的集群需允许该前缀及相应 Topic 的读取权限。 |
 
 使用 `Ctrl+K`（Mac 上为 `⌘K`）打开命令面板，使用 `Ctrl+N` 或 `⌘N` 新建连接。
+
+### PostgreSQL 代理连接
+
+如果旧版提示 `unsupported startup parameter: statement_timeout`，请升级至 v0.2.14 或更新版本，用原配置重新「测试连接」。工作台已从启动报文中移除这个参数。直连 PostgreSQL 时，工作台在连接成功后设置 30 秒语句超时。导出操作使用独立的只读事务，每条语句限时 120 秒。
+
+当代理返回的进程编号与数据库实际编号不一致时，工作台会在事务内临时设置超时和所选 Schema。此时如需执行 `VACUUM` 等不能在事务中运行的命令，请在未选定 Schema 且未开启事务的可写查询窗口执行。此类窗口通过客户端限制查询等待时间。
+
+这类代理可能把同一个数据库进程分配给不同用户。取消查询时，工作台会断开当前连接，避免按旧进程编号取消其他用户的查询。请重新连接后继续操作。断开连接不能保证服务器已停止执行，重试写操作前请先核对结果。
 
 ## 开发与测试
 

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createSecureContext, createServer as createTlsServer } from 'node:tls';
+import pg from 'pg';
 import { Server, utils } from 'ssh2';
 import { openPostgres } from '../src/main/postgres';
 import type { Service } from '../src/main/service';
@@ -21,12 +22,70 @@ const freshSignal = () => new AbortController().signal;
 const run = <T>(service: Service, action: string, input: Record<string, unknown> = {}, readOnly = false) =>
   service.run(action, input, freshSignal(), readOnly) as Promise<T>;
 
-test('PostgreSQL metadata, composite keys, bounded results, read-only mode and cancellation', { skip: !enabled }, async () => {
+test('PostgreSQL starts without SQL timeouts and preserves the original authentication error', async t => {
+  const packets: string[][] = [];
+  const proxy = createServer(socket => {
+    let packet = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      packet = Buffer.concat([packet, chunk]);
+      if (packet.length < 4 || packet.length < packet.readUInt32BE()) return;
+      socket.removeAllListeners('data');
+      const params = packet.subarray(8).toString().split('\0');
+      packets.push(params);
+      const error = params.includes('statement_timeout')
+        ? 'C08P01\0Munsupported startup parameter: statement_timeout'
+        : 'C28P01\0Mtest authentication failure';
+      const payload = Buffer.from(`SFATAL\0${error}\0\0`);
+      const header = Buffer.alloc(5);
+      header.write('E');
+      header.writeUInt32BE(payload.length + 4, 1);
+      socket.end(Buffer.concat([header, payload]));
+    });
+  });
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => proxy.close(() => resolve())));
+  const port = (proxy.address() as AddressInfo).port;
+  await assert.rejects(openPostgres({ ...config, port, database: '' }, AbortSignal.timeout(3000)), { code: '28P01' });
+  assert.equal(packets.length, 1);
+  assert(packets[0].includes('DevTools Workbench'));
+  assert(!packets[0].includes('statement_timeout'));
+});
+
+test('PostgreSQL keeps settings local when a proxy sends a virtual backend ID', { skip: !enabled }, async t => {
+  const connect = pg.Client.prototype.connect;
+  const connections = t.mock.method(pg.Client.prototype, 'connect', function (this: pg.Client) {
+    this.connection.prependOnceListener('backendKeyData', message => { message.processID = -1; });
+    return Reflect.apply(connect, this, []);
+  });
+  const service = await openPostgres(config, freshSignal(), 'pg_catalog');
+  t.after(() => service.close());
+  const sql = "SELECT current_schema(), current_setting('statement_timeout')";
+  for (const readOnly of [true, false]) {
+    const result = await run<{ rows: unknown[][] }>(service, 'query', { sql }, readOnly);
+    assert.deepEqual(result.rows, [['pg_catalog', '30s']]);
+  }
+  await run(service, 'transaction', { operation: 'begin' });
+  await assert.rejects(run(service, 'query', { sql: 'SELECT 1/0' }), { code: '22012' });
+  await run(service, 'transaction', { operation: 'rollback' });
+  const controller = new AbortController();
+  const pending = service.run('query', { sql: 'SELECT pg_sleep(0.5)' }, controller.signal, true);
+  setTimeout(() => controller.abort(), 50);
+  await assert.rejects(pending, { name: 'AbortError' });
+  await assert.rejects(run(service, 'databases'), /重新连接/);
+  assert.equal(connections.mock.callCount(), 1, 'must not issue a separate cancel against a reused PID');
+});
+
+test('PostgreSQL metadata, composite keys, bounded results, read-only mode and cancellation', { skip: !enabled }, async t => {
+  const startup = t.mock.method(pg.Connection.prototype as pg.Connection & {
+    startup(params: Record<string, string>): void;
+  }, 'startup');
   const service = await openPostgres(config, freshSignal());
   const schema = 'test_' + randomUUID().replaceAll('-', '');
   const table = 'quoted"items';
   const qualified = `"${schema}"."quoted""items"`;
   try {
+    const timeout = await run<{ rows: string[][] }>(service, 'query', { sql: 'SHOW statement_timeout' });
+    assert.deepEqual(timeout.rows, [['30s']]);
     await run(service, 'query', { sql: `CREATE SCHEMA "${schema}"` });
     await run(service, 'query', { sql: `CREATE TABLE ${qualified} (
       id BIGINT, "data-key" TEXT, value JSONB, PRIMARY KEY (id, "data-key") INCLUDE (value)
@@ -81,6 +140,9 @@ test('PostgreSQL metadata, composite keys, bounded results, read-only mode and c
     }
     await run(service, 'transaction', { operation: 'rollback' });
     assert.deepEqual((await run<{ rows: unknown[][] }>(service, 'query', { sql: 'SELECT 2' })).rows, [[2]]);
+    await service.exportTable({ schema, table, columns: ['id'] }, freshSignal(), async () => {});
+    assert.equal(startup.mock.callCount(), 3, 'main session, cancellation and export');
+    for (const call of startup.mock.calls) assert(!('statement_timeout' in call.arguments[0]));
   } finally {
     await run(service, 'query', { sql: `DROP SCHEMA IF EXISTS "${schema}" CASCADE` }).catch(() => undefined);
     await service.close();

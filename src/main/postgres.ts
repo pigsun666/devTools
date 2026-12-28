@@ -11,6 +11,7 @@ import { design, details, importCsv, objects, pgObject, schemas } from './pg-obj
 import { batchInput, identifier, mutateTable, qualified, quoteIdentifier, rowInput, rowQuery, tableInfo, updateInput } from './pg-data';
 
 const { Client, Query } = pg;
+const statementTimeoutMs = 30_000;
 const maxResultRows = 10000;
 const maxResultBytes = 16 * 1024 * 1024;
 const sqlText = z.string().trim().min(1).max(1024 * 1024);
@@ -57,6 +58,37 @@ async function connect(config: ClientConfig, signal: AbortSignal): Promise<PgCli
     return client;
   } catch (error) {
     await client.end().catch(() => undefined);
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', stop);
+  }
+}
+
+async function setSchema(client: PgClient, schema: string, local: boolean) {
+  const scope = await client.query(
+    `SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident(nspname), $2)
+     FROM pg_catalog.pg_namespace WHERE nspname = $1 AND pg_catalog.has_schema_privilege(oid, 'USAGE')`, [schema, local],
+  );
+  if (!scope.rowCount) throw new Error(`Schema「${schema}」不存在或当前账号没有 USAGE 权限。`);
+}
+
+async function initializeSession(client: PgClient, signal: AbortSignal, schema?: string) {
+  const stop = () => void client.end().catch(() => undefined);
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    signal.throwIfAborted();
+    // Some proxies reject statement_timeout in StartupMessage. A virtual backend
+    // ID also means we cannot assume a session SET or an old PID is safe to reuse.
+    const info = await client.query<{ pid: number }>('SELECT pg_catalog.pg_backend_pid() AS pid');
+    const pid = info.rows[0].pid;
+    const dedicated = 'processID' in client && client.processID === pid;
+    if (dedicated) await client.query(`SET statement_timeout = ${statementTimeoutMs}`);
+    // Validate the selected schema now. A pool needs it reapplied in each transaction.
+    if (schema !== undefined) await setSchema(client, schema, !dedicated);
+    signal.throwIfAborted();
+    return dedicated ? pid : undefined;
+  } catch (error) {
     signal.throwIfAborted();
     throw error;
   } finally {
@@ -260,12 +292,11 @@ export async function openPostgres(
     database: connection.database || 'postgres',
     ssl: connection.tls ? tlsOptions(connection) : false,
     connectionTimeoutMillis: 8000,
-    statement_timeout: 30000,
     application_name: 'DevTools Workbench',
     keepAlive: true,
   };
   let client: PgClient;
-  let pid: number;
+  let pid: number | undefined;
   try {
     try {
       client = await connect(config, signal);
@@ -274,16 +305,7 @@ export async function openPostgres(
       config.database = 'template1';
       client = await connect(config, signal);
     }
-    if (schema !== undefined) {
-      const scope = await client.query(
-        `SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident(nspname), false)
-         FROM pg_catalog.pg_namespace WHERE nspname = $1 AND pg_catalog.has_schema_privilege(oid, 'USAGE')`, [schema],
-      );
-      if (!scope.rowCount) throw new Error(`Schema「${schema}」不存在或当前账号没有 USAGE 权限。`);
-    }
-    const info = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
-    pid = info.rows[0].pid;
-    signal.throwIfAborted();
+    pid = await initializeSession(client, signal, schema);
   } catch (error) {
     tunnel?.close();
     if (client!) await client.end().catch(() => undefined);
@@ -295,29 +317,53 @@ export async function openPostgres(
   let cancellation: Promise<void> | undefined;
 
   async function cancel() {
-    const cancellation = await connect({ ...config, statement_timeout: 5000 }, new AbortController().signal);
+    if (pid === undefined) {
+      // A transaction pool can already have reassigned the original PID.
+      closed = true;
+      await client.end();
+      return;
+    }
+    const cancellation = await connect({ ...config, query_timeout: 5000 }, new AbortController().signal);
     try {
+      await cancellation.query('SET statement_timeout = 5000');
       await cancellation.query('SELECT pg_cancel_backend($1)', [pid]);
     } finally {
       await cancellation.end();
     }
   }
 
-  async function readOperation<T>(readOnly: boolean, signal: AbortSignal, execute: () => Promise<T>): Promise<T> {
-    if (!readOnly || transaction === 'readOnly') return execute();
-    if (transaction === 'writable') throw new Error('请先回滚已打开的写事务。');
-    await client.query('BEGIN READ ONLY');
+  async function begin(readOnly: boolean) {
+    await client.query(readOnly ? 'BEGIN READ ONLY' : 'BEGIN');
+    if (pid !== undefined) return;
+    try {
+      await client.query(`SET LOCAL statement_timeout = ${statementTimeoutMs}`);
+      if (schema !== undefined) await setSchema(client, schema, true);
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async function withQueryScope<T>(readOnly: boolean, signal: AbortSignal, execute: () => Promise<T>): Promise<T> {
+    if (readOnly && transaction === 'writable') throw new Error('请先回滚已打开的写事务。');
+    // A pool needs a transaction to keep the selected schema local to this statement.
+    if (transaction || (!readOnly && (pid !== undefined || schema === undefined))) return execute();
+    await begin(readOnly);
+    let commit = false;
     try {
       signal.throwIfAborted();
-      return await execute();
+      const result = await execute();
+      signal.throwIfAborted();
+      commit = !readOnly;
+      return result;
     } finally {
       await cancellation;
-      await client.query('ROLLBACK');
+      if (!closed) await client.query(commit ? 'COMMIT' : 'ROLLBACK');
     }
   }
 
   function query(sql: string, readOnly: boolean, signal: AbortSignal): Promise<QueryOutput> {
-    return readOperation(readOnly, signal, () => streamQuery(client, { text: sql }, Boolean(transaction)));
+    return withQueryScope(readOnly, signal, () => streamQuery(client, { text: sql }, Boolean(transaction)));
   }
 
   async function run(action: string, input: Record<string, unknown>, signal: AbortSignal, readOnly: boolean): Promise<unknown> {
@@ -404,7 +450,7 @@ export async function openPostgres(
         const { operation } = z.object({ operation: z.enum(['begin', 'commit', 'rollback']) }).parse(input);
         if (operation === 'begin') {
           if (transaction) throw new Error('已有一个打开的事务。');
-          await client.query(readOnly ? 'BEGIN READ ONLY' : 'BEGIN');
+          await begin(readOnly);
           transaction = readOnly ? 'readOnly' : 'writable';
         } else {
           if (!transaction) throw new Error('当前没有打开的事务。');
@@ -421,7 +467,7 @@ export async function openPostgres(
       }
       case 'rows': {
         const options = rowInput.parse(input);
-        return readOperation(readOnly, signal, async () => {
+        return withQueryScope(readOnly, signal, async () => {
           const info = await tableInfo(client, options.schema, options.table);
           signal.throwIfAborted();
           const limit = options.limit;
@@ -460,16 +506,17 @@ export async function openPostgres(
 
   return {
     async exportTable(input, signal, write) {
-      if (closed) throw new Error('PostgreSQL 连接已断开。');
+      if (closed) throw new Error('PostgreSQL 连接已断开，请重新连接。');
       const options = exportInput.parse(input);
       // Give the export its own read-only snapshot and leave editor transactions alone.
-      const reader = await connect({ ...config, statement_timeout: 120_000 }, signal);
+      const reader = await connect(config, signal);
       let stopping: Promise<void> | undefined;
       const stop = () => { stopping ??= reader.end().catch(() => undefined); };
       signal.addEventListener('abort', stop, { once: true });
       try {
         signal.throwIfAborted();
         await reader.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        await reader.query('SET LOCAL statement_timeout = 120000');
         const info = await tableInfo(reader, options.schema, options.table);
         signal.throwIfAborted();
         const query = rowQuery(options, info, undefined, options.columns);
@@ -490,9 +537,14 @@ export async function openPostgres(
       }
     },
     async run(action, input, signal, readOnly) {
-      if (closed) throw new Error('PostgreSQL 连接已断开。');
+      if (closed) throw new Error('PostgreSQL 连接已断开，请重新连接。');
       if (busy) throw new Error('连接正在执行另一项操作。');
       signal.throwIfAborted();
+      // Only unscoped autocommit SQL through a pool lacks a server-side timeout.
+      // Don't cut a multi-statement import short or race SET LOCAL with a client timer.
+      const deadline = pid === undefined && !transaction && !readOnly && schema === undefined &&
+        (action === 'query' || action === 'explain') ? AbortSignal.timeout(statementTimeoutMs) : undefined;
+      if (deadline) signal = AbortSignal.any([signal, deadline]);
       busy = true;
       const abort = () => {
         cancellation ??= cancel().catch(() => undefined);
@@ -503,12 +555,12 @@ export async function openPostgres(
         signal.throwIfAborted();
         return result;
       } catch (error) {
+        if (deadline?.aborted) throw new Error('查询超时，代理连接已断开。请重新连接并核对写入结果后再重试。');
         signal.throwIfAborted();
         throw error;
       } finally {
         signal.removeEventListener('abort', abort);
-        // The backend PID is reused for the whole session. Keep this session busy
-        // until the cancellation request has settled, so it cannot hit a later query.
+        // Keep this session busy so a late cancellation cannot hit a later query.
         await cancellation;
         cancellation = undefined;
         busy = false;
