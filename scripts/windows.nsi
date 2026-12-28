@@ -56,7 +56,8 @@ FunctionEnd
 
 ; Check both the interactive directory page and silent installations using /D=.
 Function CheckInstallDirectory
-  GetFullPathName $INSTDIR "$INSTDIR"
+  ; GetFullPathName can return an empty string when a first-install target
+  ; does not exist yet. NSIS supplies an absolute path for the page and /D=.
   ${GetRoot} "$INSTDIR" $0
   ${If} $0 == ""
   ${OrIf} $INSTDIR == "$0\"
@@ -68,9 +69,10 @@ Function CheckInstallDirectory
   ReadRegStr $1 HKCU "${UNINSTALL_KEY}" "InstallLocation"
   ${If} $1 != ""
   ${AndIf} ${FileExists} "$1\${EXE}"
-    GetFullPathName $1 "$1"
     ${If} $INSTDIR != $1
       MessageBox MB_OK|MB_ICONEXCLAMATION "$(MoveApp)" /SD IDOK
+      IfSilent 0 +2
+      SetErrorLevel 11
       Abort
     ${EndIf}
     Return
@@ -84,6 +86,8 @@ Function CheckInstallDirectory
   Return
   invalid:
     MessageBox MB_OK|MB_ICONEXCLAMATION "$(ChooseFolder)" /SD IDOK
+    IfSilent 0 +2
+    SetErrorLevel 10
     Abort
 FunctionEnd
 
@@ -127,6 +131,7 @@ Section "Install"
   Goto installed
   writeFailed:
     MessageBox MB_OK|MB_ICONSTOP "$(NotWritable)" /SD IDOK
+    SetErrorLevel 12
     Abort
   installed:
 SectionEnd
