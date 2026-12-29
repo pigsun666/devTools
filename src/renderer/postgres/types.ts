@@ -21,6 +21,14 @@ export interface Result {
   resolvedRelation?: string;
 }
 
+export interface ScriptResult {
+  results: Result[];
+  statementCount: number;
+  transaction: boolean;
+  catalogChanged: boolean;
+  outcome: 'committed' | 'rolledBack' | 'pending';
+}
+
 export interface Column {
   name: string;
   type: string;

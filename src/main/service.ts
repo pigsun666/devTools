@@ -1,5 +1,6 @@
 export interface Service {
-  run(action: string, input: Record<string, unknown>, signal: AbortSignal, readOnly: boolean): Promise<unknown>;
+  readonly disconnected?: AbortSignal;
+  run(action: string, input: Record<string, unknown>, signal: AbortSignal, readOnly: boolean, scriptDestination?: string): Promise<unknown>;
   close(): Promise<void>;
   exportTable?(
     input: Record<string, unknown>, signal: AbortSignal,

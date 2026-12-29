@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Code2, Columns3, Copy, ExternalLink, ListTree } from 'lucide-react';
-import { bridge, Button, IconButton, Notice, runAction, Skeleton, Table, toast, useRequest } from '../ui';
+import { bridge, Button, copyText, IconButton, Notice, runAction, Skeleton, Table, useRequest } from '../ui';
 import { kinds, type DbObject } from './types';
 
 export interface ObjectStructure {
@@ -44,10 +44,25 @@ export function ObjectDetails({ sessionId, connectionId, database, visible, obje
   initialPage?: 'structure' | 'ddl'; sessionId?: string; object: DbObject; onNavigate: (schema: string, name: string, kind: string, identity?: string) => void;
 }) {
   const request = useRequest();
-  const [details, setDetails] = useState<Details>();
+  const [result, setDetails] = useState<Details>();
+  const [invalidated, setInvalidated] = useState(true);
+  const details = invalidated || request.pending || request.error ? undefined : result;
   const [page, setPage] = useState<'structure' | 'dependencies' | 'ddl'>(initialPage ?? 'structure');
 
+  useEffect(() => {
+    if (!connectionId || !database) return;
+    function changed(event: Event) {
+      const scope = (event as CustomEvent).detail;
+      if (scope?.connectionId === connectionId && scope.database === database && (!scope.schema || scope.schema === object.schema)) {
+        setInvalidated(true);
+      }
+    }
+    window.addEventListener('postgres-table-changed', changed);
+    return () => window.removeEventListener('postgres-table-changed', changed);
+  }, [connectionId, database, object.schema]);
+
   function load() {
+    setInvalidated(false);
     if (connectionId && database) {
       void request.execute(id => bridge().postgresCatalog(connectionId, database, 'details', { ...object }, id) as Promise<Details>, setDetails);
     } else if (sessionId) {
@@ -55,7 +70,9 @@ export function ObjectDetails({ sessionId, connectionId, database, visible, obje
     }
   }
 
-  useEffect(() => { if (visible && !details && !request.error) load(); }, [visible]);
+  useEffect(() => {
+    if (visible && invalidated && !request.pending) load();
+  }, [visible, invalidated, request.pending]);
 
   const isTableLike = object.kind === 'table' || object.kind === 'view' || object.kind === 'materialized view';
   const showColumns = !!details && (details.columns.length > 0 || isTableLike);
@@ -65,10 +82,7 @@ export function ObjectDetails({ sessionId, connectionId, database, visible, obje
 
   function copyDdl() {
     if (!details?.sql) return;
-    void bridge().writeClipboard(details.sql).then(
-      () => toast.success('已复制 DDL 到剪贴板'),
-      () => toast.error('无法写入剪贴板'),
-    );
+    copyText(details.sql, '已复制 DDL 到剪贴板');
   }
 
   return (
@@ -82,9 +96,9 @@ export function ObjectDetails({ sessionId, connectionId, database, visible, obje
         </div>
       </div>
       {scopeLabel && <p className="pg-inspection-path" title={scopeLabel}>{scopeLabel}</p>}
-      {request.error && <Notice kind="error">{request.error}</Notice>}
+      {request.error && !invalidated && <Notice kind="error">{request.error}</Notice>}
       {!details && (
-        request.pending
+        request.pending || invalidated
           ? <Skeleton rows={5} />
           : <p className="placeholder"><Button onClick={load}>重试读取</Button></p>
       )}

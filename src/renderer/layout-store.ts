@@ -72,45 +72,96 @@ export interface PersistedQueryTab {
   savedDatabase?: string;
 }
 
+export type QueryHistoryEntry = { createdAt: number; sql: string };
+
 export interface PersistedQueryStore {
   activeId?: string;
   queries: PersistedQueryTab[];
-  history: { createdAt: number; sql: string }[];
 }
 
-export function loadQueryDrafts(connectionId?: string, database?: string): PersistedQueryStore | null {
-  if (!connectionId || !database) return null;
-  try {
-    const raw = localStorage.getItem(`${QUERY_DRAFT_PREFIX}${connectionId}:${database}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PersistedQueryStore>;
-    if (!Array.isArray(parsed.queries) || !parsed.queries.length) return null;
-    return {
-      activeId: typeof parsed.activeId === 'string' ? parsed.activeId : undefined,
-      queries: parsed.queries.slice(0, 20),
-      history: Array.isArray(parsed.history) ? parsed.history.slice(0, 100) : [],
-    };
-  } catch {
-    return null;
+export function queryDraftScope(schema?: string, object?: { schema: string; kind: string; name: string; identity: string }, command?: string) {
+  return JSON.stringify([object?.schema ?? schema ?? null, object?.kind ?? null, object?.name ?? null,
+    object?.identity ?? null, command && command !== 'data' ? command : null]);
+}
+
+function draftPrefix(connectionId: string, database: string) {
+  return `devtools.queryDrafts.v3:${JSON.stringify([connectionId, database])}:`;
+}
+
+function readDrafts(key: string, legacyKey?: string): PersistedQueryStore | undefined {
+  const raw = localStorage.getItem(key) ?? (legacyKey && localStorage.getItem(legacyKey));
+  if (!raw) return;
+  const parsed = JSON.parse(raw) as Partial<PersistedQueryStore>;
+  if (!Array.isArray(parsed.queries) || !parsed.queries.length ||
+    parsed.queries.some(query => typeof query?.id !== 'string' || typeof query.name !== 'string' || typeof query.sql !== 'string')) {
+    throw new Error('本地查询草稿格式错误。');
+  }
+  const queries = parsed.queries;
+  return { activeId: queries.find(query => query.id === parsed.activeId)?.id ?? queries[0].id, queries };
+}
+
+export function loadQueryDrafts(connectionId: string, database: string, scope: string) {
+  // 旧版只有数据库级草稿，保留给该库的主查询页，避免每张表重复恢复。
+  const legacyKey = scope === queryDraftScope() ? `${QUERY_DRAFT_PREFIX}${connectionId}:${database}` : undefined;
+  return readDrafts(draftPrefix(connectionId, database) + scope, legacyKey);
+}
+
+export function serializeQueryDrafts(activeId: string, queries: PersistedQueryTab[]) {
+  return JSON.stringify({ activeId, queries: queries.map(({ id, name, sql, savedId, savedSql, savedDatabase }) =>
+    ({ id, name, sql, savedId, savedSql, savedDatabase })) });
+}
+
+export function saveQueryDrafts(connectionId: string, database: string, scope: string, snapshot: string) {
+  localStorage.setItem(draftPrefix(connectionId, database) + scope, snapshot);
+}
+
+export function moveQueryDrafts(connectionId: string, database: string, from: string, to: string) {
+  const source = loadQueryDrafts(connectionId, database, from);
+  const target = loadQueryDrafts(connectionId, database, to);
+  if (!source || from === to) return target;
+  const queries = [...source.queries];
+  for (const query of target?.queries ?? []) {
+    const existing = queries.find(item => item.id === query.id);
+    if (existing && existing.sql === query.sql) continue;
+    queries.push(existing ? { ...query, id: crypto.randomUUID() } : query);
+  }
+  const activeId = source.activeId ?? queries[0].id;
+  saveQueryDrafts(connectionId, database, to, serializeQueryDrafts(activeId, queries));
+  localStorage.removeItem(draftPrefix(connectionId, database) + from);
+  return { activeId, queries };
+}
+
+export function renameTableDrafts(connectionId: string, database: string | undefined,
+  previous: { schema: string; name: string }, next: { schema: string; name: string }) {
+  if (!database) return;
+  const prefix = draftPrefix(connectionId, database);
+  const scopes = Object.keys(localStorage).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+  for (const scope of scopes) {
+    const [schema, kind, name, identity, command] = JSON.parse(scope);
+    if (schema !== previous.schema || kind !== 'table' || name !== previous.name) continue;
+    moveQueryDrafts(connectionId, database, scope, queryDraftScope(next.schema, { ...next, kind, identity }, command));
   }
 }
 
-export function saveQueryDrafts(connectionId: string | undefined, database: string | undefined, store: PersistedQueryStore) {
-  if (!connectionId || !database) return;
-  try {
-    localStorage.setItem(`${QUERY_DRAFT_PREFIX}${connectionId}:${database}`, JSON.stringify({
-      activeId: store.activeId,
-      queries: store.queries.slice(0, 20).map(q => ({
-        id: q.id,
-        name: q.name,
-        sql: q.sql,
-        savedId: q.savedId,
-        savedSql: q.savedSql,
-        savedDatabase: q.savedDatabase,
-      })),
-      history: store.history.slice(0, 100),
-    }));
-  } catch {
-    /* Ignore storage quota errors */
+function historyKey(connectionId: string, database: string) {
+  return `devtools.queryHistory.v3:${JSON.stringify([connectionId, database])}`;
+}
+
+export function loadQueryHistory(connectionId: string, database: string): QueryHistoryEntry[] {
+  const raw = localStorage.getItem(historyKey(connectionId, database)) ??
+    localStorage.getItem(`${QUERY_DRAFT_PREFIX}${connectionId}:${database}`);
+  if (!raw) return [];
+  const { history } = JSON.parse(raw);
+  if (history === undefined) return [];
+  if (!Array.isArray(history) || history.some(entry => typeof entry?.sql !== 'string' || typeof entry.createdAt !== 'number')) {
+    throw new Error('本地查询历史格式错误。');
   }
+  return history.slice(0, 100);
+}
+
+export function appendQueryHistory(connectionId: string, database: string, entry: QueryHistoryEntry) {
+  // 同库多个工作区共享历史，仅在实际新增时读取、追加，切库或编辑文本均不写入。
+  const history = [entry, ...loadQueryHistory(connectionId, database)].slice(0, 100);
+  localStorage.setItem(historyKey(connectionId, database), JSON.stringify({ history }));
+  return history;
 }

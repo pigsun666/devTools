@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   ArrowUpRight,
+  CaseSensitive,
   ChevronDown,
   ChevronRight,
   Clock3,
@@ -23,13 +24,13 @@ import {
   Table2,
   X,
 } from 'lucide-react';
-import { blankConnection, toolOrder, type Connection, type ConnectionSummary, type Tool } from '../shared/contracts';
+import { blankConnection, toolOrder, type Connection, type ConnectionSummary, type PostgresSessionInfo, type Tool } from '../shared/contracts';
 import { ConnectionForm } from './ConnectionForm';
-import { tableCommands, type TableCommand } from './postgres/TableMenu';
+import { nameEntry, tableCommands, tableNameEntries, tableNameShortcut, type TableCommand } from './postgres/TableMenu';
 import { PostgresTree, visibleDatabaseNames, type PgTreeObject, type WorkspaceCommand } from './PostgresTree';
-import { PostgresWorkspace, type WorkspaceRuntimeInfo } from './PostgresWorkspace';
+import { PostgresWorkspace, type TableRequest, type WorkspaceRuntimeInfo } from './PostgresWorkspace';
 import { TreeInspectionPanel, type SidebarInspection } from './postgres/TreeInspection';
-import { useContextMenu } from './ContextMenu';
+import { copyShortcut, useContextMenu } from './ContextMenu';
 import { ThemeControl } from './ThemeControl';
 import { CommandPalette } from './CommandPalette';
 import { tabCloseEntries } from './tab-actions';
@@ -37,11 +38,13 @@ import { RedisWorkspace } from './RedisWorkspace';
 import { KafkaWorkspace } from './KafkaWorkspace';
 import {
   loadLayoutState,
+  renameTableDrafts,
   saveLayoutState,
   type PersistedTab,
 } from './layout-store';
 import {
   bridge,
+  copyText,
   Button,
   Confirm,
   Empty,
@@ -61,21 +64,29 @@ import {
 } from './ui';
 
 type Tab = { id: string; tool: Tool } & (
-  | { type: 'connection'; summary: ConnectionSummary; revision: number; database?: string; schema?: string; object?: PgTreeObject; command?: WorkspaceCommand; ddlRequest?: number }
+  | { type: 'connection'; summary: ConnectionSummary; revision: number; activated?: boolean; sessionState?: 'open' | 'lost'; queryLost?: boolean; baseDisconnected?: boolean; queryRevision?: number; database?: string; schema?: string; object?: PgTreeObject; command?: WorkspaceCommand; tableRequest?: TableRequest }
   | { type: 'form'; draft: Connection }
 );
+
+function tableKey(id: string, database: string | undefined, table: PgTreeObject) {
+  return JSON.stringify([id, database, table.schema, table.name]);
+}
+
+function disconnectedTab(tab: Tab & { type: 'connection' }): Tab {
+  return { ...tab, activated: false, baseDisconnected: false, queryLost: false, sessionState: undefined, tableRequest: undefined };
+}
 
 export function App() {
   const initialLayout = useRef(loadLayoutState());
   const [tool, setTool] = useState<Tool>(initialLayout.current.tool);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [active, setActive] = useState<string | null>(null);
-  const [activatedTabs, setActivatedTabs] = useState<Set<string>>(() => new Set());
+  const [sessions, setSessions] = useState<PostgresSessionInfo[]>([]);
   const [summaries, setSummaries] = useState<ConnectionSummary[]>([]);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('正在读取连接配置…');
-  const [runtimeInfo, setRuntimeInfo] = useState<WorkspaceRuntimeInfo>({});
+  const [workspaceInfo, setRuntimeInfo] = useState<WorkspaceRuntimeInfo>({});
   const [confirm, setConfirm] = useState<ConnectionSummary | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(initialLayout.current.sidebarWidth);
   const [inspectorWidth, setInspectorWidth] = useState(initialLayout.current.inspectorWidth);
@@ -84,26 +95,47 @@ export function App() {
   const [inspectorVisible, setInspectorVisible] = useState(initialLayout.current.inspectorVisible);
   const [sidebarInspection, setSidebarInspection] = useState<SidebarInspection>();
   const [sidebarFilter, setSidebarFilter] = useState('');
-  const [expandedConnections, setExpandedConnections] = useState<Record<string, boolean>>(initialLayout.current.expandedConnections);
+  const [objectFilter, setObjectFilter] = useState('');
+  const [matchCase, setMatchCase] = useState(false);
+  const [collapsedResults, setCollapsedResults] = useState<Record<string, boolean>>({});
+  const filterInput = useRef<HTMLInputElement>(null);
+  const filterResults = useRef<HTMLDivElement>(null);
+  const objectQuery = tool === 'postgres' ? objectFilter.trim() : '';
+  const [expandedConnections, setExpandedConnections] = useState<Record<string, boolean>>({});
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
   const lastTab = useRef<Partial<Record<Tool, string>>>({});
   const closedStack = useRef<Tab[]>([]);
   const activeTabElement = useRef<HTMLDivElement>(null);
   const dirtyTabs = useRef(new Set<string>());
+  const latestTabs = useRef(tabs);
+  useEffect(() => { latestTabs.current = tabs; }, [tabs]);
+  const reservations = useRef(new Map<string, string>());
+  const [locks, setLocks] = useState(() => new Map<string, string>());
+  const queryTargets = useRef(new Map<string, string>());
+  const disconnecting = useRef(new Set<string>());
+  const [disconnectRevision, setDisconnectRevision] = useState<Record<string, number>>({});
   const restoredLayout = useRef(false);
-  const [discardAction, setDiscardAction] = useState<() => void>();
+  const [discardAction, setDiscardAction] = useState<{ run: () => void; disconnect?: string }>();
   const dragging = useRef<{ x: number; width: number } | null>(null);
   const request = useRequest();
   const tabMenu = useContextMenu('标签操作');
   const rowMenu = useContextMenu('连接操作');
 
   const current = tabs.find((tab) => tab.id === active);
-  const activeDatabase = current?.type === 'connection' && current.tool === 'postgres' && current.database ? current : undefined;
+  function isConnected(id: string, database?: string) {
+    return sessions.some(item => item.connectionId === id && (database === undefined || item.database === database));
+  }
+  const activeDatabase = current?.type === 'connection' && current.tool === 'postgres' && current.activated &&
+    current.database && !current.queryLost && (current.baseDisconnected ? !!workspaceInfo.database && isConnected(current.summary.id, workspaceInfo.database) :
+      current.sessionState === 'open' && isConnected(current.summary.id, current.database)) ? current : undefined;
+  const runtimeInfo: WorkspaceRuntimeInfo = activeDatabase ? workspaceInfo : {};
+  const connectedCount = new Set(sessions.map(item => JSON.stringify([item.connectionId, item.database]))).size;
   const isProductionActive = current?.type === 'connection' && current.summary.environment === 'production';
 
-  const visible = summaries.filter((summary) => summary.tool === tool &&
-    [summary.name, summary.host, summary.group].some(value => value.toLowerCase().includes(sidebarFilter.trim().toLowerCase())));
+  const visible = summaries.filter((summary) => summary.tool === tool && (tool !== 'postgres' ||
+    [summary.name, summary.host, summary.group].some(value => value.toLowerCase().includes(sidebarFilter.trim().toLowerCase()))));
+  const showResults = !!objectQuery && visible.some(item => isConnected(item.id));
   const recent = visible.length > 5
     ? [...visible].filter((summary) => summary.lastUsed).sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0)).slice(0, 3)
     : [];
@@ -145,14 +177,17 @@ export function App() {
       if (saved?.type === 'connection' && saved.connectionId) {
         const summary = byId.get(saved.connectionId);
         if (!summary) continue;
-        if (index === initialLayout.current.activeTabIndex) targetIndex = restored.length;
-        restored.push(databaseTab(
+        const tab = databaseTab(
           summary,
           saved.database,
           saved.schema,
           saved.object,
-          saved.command as WorkspaceCommand | undefined,
-        ));
+          saved.command === 'copyDdl' || saved.command === 'copyName' || saved.command === 'rename' || saved.command === 'drop'
+            ? undefined : saved.command as WorkspaceCommand | undefined,
+        );
+        const previous = restored.findIndex(item => item.id === tab.id);
+        if (index === initialLayout.current.activeTabIndex) targetIndex = previous < 0 ? restored.length : previous;
+        if (previous < 0) restored.push(tab);
       }
     }
     if (restored.length) {
@@ -161,7 +196,6 @@ export function App() {
       if (targetTab) {
         setTool(targetTab.tool);
         setActive(targetTab.id);
-        setActivatedTabs(new Set([targetTab.id]));
       }
     }
   }
@@ -169,15 +203,17 @@ export function App() {
   useEffect(() => { void refresh(); }, []);
   useEffect(() => { activeTabElement.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }, [active]);
 
+  useEffect(() => bridge().onPostgresSessionsChanged(setSessions), []);
+
   useEffect(() => {
-    if (!active) return;
-    setActivatedTabs(current => {
-      if (current.has(active)) return current;
-      const next = new Set(current);
-      next.add(active);
-      return next;
-    });
-  }, [active]);
+    function confirmLeave(event: BeforeUnloadEvent) {
+      if (!dirtyTabs.current.size && !reservations.current.size) return;
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener('beforeunload', confirmLeave);
+    return () => window.removeEventListener('beforeunload', confirmLeave);
+  }, []);
 
   useEffect(() => {
     if (!ready) return;
@@ -203,16 +239,60 @@ export function App() {
     });
   }, [ready, tool, sidebarWidth, inspectorWidth, navigationVisible, inspectorVisible, expandedConnections, tabs, active]);
 
-  function afterDiscard(changes: boolean, next: () => void) {
-    if (changes) setDiscardAction(() => next);
+  function afterDiscard(changes: boolean, next: () => void, disconnect?: string) {
+    if (changes) setDiscardAction({ run: next, disconnect });
     else next();
   }
 
   function hasConnectionChanges(id: string) {
-    return tabs.some(tab => tab.type === 'connection' && tab.summary.id === id && dirtyTabs.current.has(tab.id));
+    const pending = new Set(reservations.current.values());
+    return latestTabs.current.some(tab => tab.type === 'connection' && tab.summary.id === id &&
+      (dirtyTabs.current.has(tab.id) || pending.has(tab.id)));
   }
 
-  function focus(tab: Tab) {
+  function disconnectPostgres(summary: ConnectionSummary, database?: string) {
+    const id = summary.id;
+    if (disconnecting.current.has(id) || reservations.current.has(id)) return;
+    const changes = database === undefined ? hasConnectionChanges(id) : tabs.some(tab =>
+      tab.type === 'connection' && tab.summary.id === id && dirtyTabs.current.has(tab.id) &&
+      (tab.database === database || queryTargets.current.get(tab.id) === database));
+    afterDiscard(changes, () => {
+      disconnecting.current.add(id);
+      const close = database === undefined
+        ? bridge().disconnectPostgresConnection(id)
+        : bridge().disconnectPostgresDatabase(id, database);
+      void close.then(() => {
+        setSidebarInspection(item => item?.connectionId === id &&
+          (database === undefined || item.database === database) ? undefined : item);
+        if (database === undefined) {
+          setDisconnectRevision(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
+        }
+        const targets = new Map(queryTargets.current);
+        setTabs(items => items.map(tab => {
+          if (tab.type !== 'connection' || tab.summary.id !== id || !tab.activated) return tab;
+          if (database === undefined) return disconnectedTab(tab);
+          const target = targets.get(tab.id);
+          if (tab.database === database && target && target !== database) {
+            // A query can own a session in another database. Keep that editor mounted.
+            return { ...tab, baseDisconnected: true, sessionState: undefined, tableRequest: undefined };
+          }
+          if (tab.database === database || (tab.baseDisconnected && target === database)) return disconnectedTab(tab);
+          if (target === database) return { ...tab, queryRevision: (tab.queryRevision ?? 0) + 1 };
+          return tab;
+        }));
+        const message = database === undefined
+          ? `已断开「${summary.name}」下的所有数据库` : `已断开 ${summary.name} / ${database}`;
+        setStatus(message);
+        toast.success(message);
+      }, reason => toast.error(errorMessage(reason))).finally(() => disconnecting.current.delete(id));
+    }, database === undefined ? summary.name : undefined);
+  }
+
+  function focus(tab: Tab, activate = true) {
+    if (activate && tab.type === 'connection' && tab.tool === 'postgres') {
+      setTabs(items => items.map(item => item.id === tab.id && item.type === 'connection' && !item.activated
+        ? { ...item, activated: true, sessionState: undefined, queryLost: false } : item));
+    }
     setSidebarInspection(undefined);
     lastTab.current[tab.tool] = tab.id;
     setTool(tab.tool);
@@ -235,6 +315,7 @@ export function App() {
     setSidebarInspection(undefined);
     setTool(next);
     setSidebarFilter('');
+    setObjectFilter('');
     const nextTab = tabs.find((tab) => tab.id === lastTab.current[next]) ?? tabs.findLast(tab => tab.tool === next);
     setActive(nextTab?.id ?? null);
     setSidebarOpen(false);
@@ -246,13 +327,18 @@ export function App() {
 
   function closeTabs(ids: string[]) {
     const targets = new Set(ids);
+    if (tabs.some(tab => targets.has(tab.id) && tab.type === 'form' && tab.draft.id && reservations.current.has(tab.draft.id))) {
+      toast.info('正在保存连接设置，请稍后再关闭。');
+      return;
+    }
     afterDiscard(ids.some(id => dirtyTabs.current.has(id)), () => {
+      const tabs = latestTabs.current;
       const closedItems = tabs.filter(item => targets.has(item.id) && item.type !== 'form');
       if (closedItems.length) {
         closedStack.current = [...closedStack.current, ...closedItems].slice(-12);
       }
       const remaining = tabs.filter(item => !targets.has(item.id));
-      setTabs(remaining);
+      setTabs(items => items.filter(item => !targets.has(item.id)));
       for (const name of toolOrder) {
         const last = lastTab.current[name];
         if (last && targets.has(last)) lastTab.current[name] = remaining.findLast(item => item.tool === name)?.id;
@@ -261,31 +347,131 @@ export function App() {
         const index = tabs.findIndex(item => item.id === active);
         const replacement = tabs.slice(index + 1).find(item => !targets.has(item.id) && item.tool === tool)
           ?? remaining.findLast(item => item.tool === tool) ?? remaining.at(-1);
-        if (replacement) focus(replacement);
+        if (replacement) focus(replacement, false);
         else setActive(null);
       }
     });
   }
 
   function reopenLastClosedTab() {
-    const restored = closedStack.current.pop();
-    if (!restored) return;
-    add(restored);
+    const restored = closedStack.current.at(-1);
+    if (!restored || restored.type !== 'connection' || blocked(restored)) return;
+    closedStack.current.pop();
+    add(databaseTab(restored.summary, restored.database, restored.schema, restored.object, restored.command));
+  }
+
+  function matchesTable(tab: Tab, connectionId: string, database: string | undefined, table: PgTreeObject) {
+    return tab.type === 'connection' && tab.summary.id === connectionId && tab.database === database &&
+      tab.object?.kind === 'table' && tab.object.schema === table.schema && tab.object.name === table.name;
+  }
+
+  function reserve(keys: string[], owner: string) {
+    if (keys.some(key => reservations.current.has(key))) {
+      toast.info('请等待当前操作完成后再试。');
+      return;
+    }
+    for (const key of keys) reservations.current.set(key, owner);
+    setLocks(new Map(reservations.current));
+    return () => {
+      for (const key of keys) reservations.current.delete(key);
+      setLocks(new Map(reservations.current));
+    };
+  }
+
+  function blocked(tab: Tab) {
+    if (tab.type !== 'connection') return false;
+    if (locks.has(tab.summary.id)) return true;
+    if (tab.object?.kind !== 'table') return false;
+    const owner = locks.get(tableKey(tab.summary.id, tab.database, tab.object));
+    return !!owner && owner !== tab.id;
+  }
+
+  function beforeSave(id: string) {
+    if (hasConnectionChanges(id) || disconnecting.current.has(id)) {
+      toast.error('该连接有未保存的修改、未提交的事务或进行中的操作，请先处理再保存连接设置。');
+      return;
+    }
+    return reserve([id], `edit-${id}`);
+  }
+
+  function beginTableChange(source: Tab & { type: 'connection' }, table?: PgTreeObject, target?: PgTreeObject) {
+    const id = source.summary.id;
+    if (reservations.current.has(id) || disconnecting.current.has(id)) return;
+    const matches = (tab: Tab, item: PgTreeObject) => matchesTable(tab, id, source.database, item);
+    if (table && latestTabs.current.some(tab => tab.id !== source.id && matches(tab, table) && dirtyTabs.current.has(tab.id))) {
+      toast.error('该表的其他标签有未保存的修改、未提交的事务或进行中的操作，请先处理。');
+      return;
+    }
+    if (target && latestTabs.current.some(tab => tab.id !== source.id && matches(tab, target))) {
+      toast.error('目标表已有打开的标签，请先核对表名并关闭相关标签。');
+      return;
+    }
+    const keys = [table, target].flatMap(item => item ? [tableKey(id, source.database, item)] : []);
+    return reserve(keys, source.id);
+  }
+
+  function tableChanged(source: Tab & { type: 'connection' }, previous: PgTreeObject | undefined, next: PgTreeObject | undefined, duplicate: boolean) {
+    const id = source.summary.id;
+    const matches = (tab: Tab) => !!previous && matchesTable(tab, id, source.database, previous);
+    if (previous && !duplicate) {
+      if (next) {
+        try { renameTableDrafts(id, source.database, previous, next); }
+        catch { toast.error('表已重命名，部分本地查询草稿迁移失败。'); }
+      }
+      closedStack.current = next ? closedStack.current.map(update) : closedStack.current.filter(tab => !matches(tab));
+      setSidebarInspection(item => item?.connectionId === id && item.database === source.database && item.schema === previous.schema &&
+        (item.parent === previous.name || (item.kind === 'table' && item.title === previous.name)) ? undefined : item);
+    }
+    function update(tab: Tab): Tab {
+      if (tab.type !== 'connection' || (tab.id !== source.id && (duplicate || !matches(tab)))) return tab;
+      return {
+        ...tab, object: next, schema: next?.schema ?? previous?.schema, tableRequest: undefined,
+        command: !next || tab.id === source.id ? undefined : tab.command,
+      };
+    }
+    if (previous && !next) {
+      const existing = latestTabs.current.find(tab => tab.type === 'connection' && tab.summary.id === id &&
+        tab.database === source.database && tab.schema === previous.schema && !tab.object && !tab.command);
+      const affected = new Set(latestTabs.current.filter(matches).map(tab => tab.id));
+      setTabs(items => items.filter(tab => !matches(tab) || (!existing && tab.id === source.id)).map(update));
+      setActive(current => current && affected.has(current) ? existing?.id ?? source.id : current);
+    } else setTabs(items => items.map(update));
   }
 
   function databaseTab(summary: ConnectionSummary, database?: string, schema?: string, object?: PgTreeObject, command?: WorkspaceCommand): Tab {
+    schema = object?.schema ?? schema;
     const id = database === undefined
       ? `connection-${summary.id}`
       : `database-${JSON.stringify([summary.id, database, schema ?? null, object?.kind ?? null, object?.name ?? null, object?.identity ?? null, command && command !== 'data' ? command : null])}`;
-    return { type: 'connection', id, tool: summary.tool, summary, revision: 0, database, schema, object, command };
+    // A tab keeps its React id after create, duplicate or rename. Match its current object first.
+    const existing = tabs.find(tab => tab.type === 'connection' && tab.summary.id === summary.id &&
+      tab.database === database && tab.schema === schema && tab.object?.kind === object?.kind &&
+      tab.object?.name === object?.name && tab.object?.identity === object?.identity &&
+      (tab.command ?? 'data') === (command ?? 'data'));
+    const key = existing?.id ?? (tabs.some(tab => tab.id === id) ? crypto.randomUUID() : id);
+    return { type: 'connection', id: key, tool: summary.tool, summary, revision: 0, database, schema, object, command };
   }
 
   function open(summary: ConnectionSummary, database?: string, schema?: string, object?: PgTreeObject, command?: WorkspaceCommand) {
-    if (command === 'ddl' && object) {
+    if (reservations.current.has(summary.id) || (object?.kind === 'table' &&
+        reservations.current.has(tableKey(summary.id, database, object)))) {
+      toast.info('请等待当前操作完成后再打开。');
+      return;
+    }
+    if (command === 'copyDdl' && database && object) {
+      copyText(async id => {
+        const details = await bridge().postgresCatalog(summary.id, database, 'details', { ...object }, id) as { sql: string };
+        return details.sql;
+      }, '已复制 DDL');
+      return;
+    }
+    if (object && (command === 'ddl' || (object.kind === 'table' &&
+      (!command || command === 'data' || command === 'rename' || command === 'drop')))) {
       const tab = databaseTab(summary, database, schema, object);
+      const tableRequest: TableRequest = { action: command ?? 'data' };
       setTabs(current => current.some(item => item.id === tab.id)
-        ? current.map(item => item.id === tab.id && item.type === 'connection' ? { ...item, ddlRequest: (item.ddlRequest ?? 0) + 1 } : item)
-        : [...current, { ...tab, ddlRequest: 1 }]);
+        ? current.map(item => item.id === tab.id && item.type === 'connection' ? { ...item, tableRequest } : item)
+        : [...current, { ...tab, tableRequest }]);
       focus(tab);
       return;
     }
@@ -332,14 +518,14 @@ export function App() {
     const id = `edit-${summary.id}`;
     const existing = tabs.find((tab) => tab.id === id);
     if (existing) focus(existing);
-    else afterDiscard(hasConnectionChanges(summary.id), () => void request.execute(() => bridge().get(summary.id), (draft) => add({ type: 'form', id, tool: draft.tool, draft })));
+    else void request.execute(() => bridge().get(summary.id), draft => add({ type: 'form', id, tool: draft.tool, draft }));
   }
 
   function saved(tabId: string, summary: ConnectionSummary) {
     setSummaries((items) => [...items.filter((item) => item.id !== summary.id), summary]);
     setTabs((items) => items.flatMap((item) => {
       if (item.id === tabId) return [];
-      return item.type === 'connection' && item.summary.id === summary.id ? [{ ...item, summary, revision: item.revision + 1 }] : [item];
+      return item.type === 'connection' && item.summary.id === summary.id ? [disconnectedTab({ ...item, summary, revision: item.revision + 1 })] : [item];
     }));
     setStatus('连接配置已加密保存');
     toast.success(`「${summary.name}」已加密保存`);
@@ -465,6 +651,10 @@ export function App() {
   function openRowMenu(anchor: HTMLElement, summary: ConnectionSummary, fromEvent?: React.MouseEvent<HTMLElement>) {
     const entries = [
       { label: '打开连接', action: () => open(summary) },
+      ...(summary.tool === 'postgres' ? [{
+        label: '断开连接', action: () => disconnectPostgres(summary), disabled: disconnecting.current.has(summary.id),
+      }] : []),
+      nameEntry(summary.name, '复制连接名'),
       { label: '编辑连接设置', action: () => edit(summary) },
       { label: '删除连接', danger: true, separator: true, action: () => setConfirm(summary) },
     ];
@@ -472,17 +662,23 @@ export function App() {
     else rowMenu.open(anchor, entries);
   }
 
-  function summaryRow(summary: ConnectionSummary, recentRow = false) {
+  function summaryRow(summary: ConnectionSummary, recentRow = false, filtering = false) {
     const Icon = toolIcons[summary.tool];
     const overview = tabs.find(tab => tab.id === `connection-${summary.id}`);
-    const expanded = !!expandedConnections[summary.id];
+    const expanded = filtering ? !collapsedResults[summary.id] : !!expandedConnections[summary.id];
     const postgres = summary.tool === 'postgres';
+    const toggle = () => {
+      const update = filtering ? setCollapsedResults : setExpandedConnections;
+      update(items => ({ ...items, [summary.id]: !items[summary.id] }));
+    };
     const isCurrent = current?.type === 'connection' && current.summary.id === summary.id;
     return (
       <div key={recentRow ? `recent-${summary.id}` : summary.id} className="connection-entry">
         <div
           className={`connection-row${isCurrent ? ' is-current' : ''}`}
-          onContextMenu={!recentRow ? event => openRowMenu(event.currentTarget, summary, event) : undefined}
+          data-connected={postgres ? isConnected(summary.id) : undefined}
+          onKeyDown={event => copyShortcut(event, [nameEntry(summary.name, '复制连接名')])}
+          onContextMenu={postgres || !recentRow ? event => openRowMenu(event.currentTarget, summary, event) : undefined}
         >
           {postgres && !recentRow && (
             <IconButton
@@ -490,17 +686,17 @@ export function App() {
               icon={ChevronRight}
               label={`${expanded ? '折叠' : '展开'} ${summary.name} 的数据库`}
               aria-expanded={expanded}
-              onClick={() => setExpandedConnections(current => ({ ...current, [summary.id]: !expanded }))}
+              onClick={toggle}
             />
           )}
           <button
             type="button"
             className="connection-open"
-            title={`${summary.host}:${summary.port}`}
-            onClick={() => {
-              if (postgres && !expanded) setExpandedConnections(current => ({ ...current, [summary.id]: true }));
-              open(summary);
+            title={`${summary.host}:${summary.port}${postgres && !recentRow ? ' · 双击展开或折叠 · 回车打开连接' : ''}`}
+            onClick={event => {
+              if (!postgres || recentRow || event.detail === 0) open(summary);
             }}
+            onDoubleClick={postgres && !recentRow ? toggle : undefined}
           >
             <Icon size={14} strokeWidth={1.65} />
             <span>{summary.name}</span>
@@ -519,10 +715,17 @@ export function App() {
           <PostgresTree
             key={overview?.type === 'connection' ? overview.revision : 0}
             connection={summary}
+            filter={filtering ? objectQuery : undefined}
+            matchCase={matchCase}
             expanded={expanded}
+            connectedDatabases={new Set(sessions.filter(item => item.connectionId === summary.id).map(item => item.database))}
+            disconnectRevision={disconnectRevision[summary.id] ?? 0}
+            onDisconnect={database => disconnectPostgres(summary, database)}
             selectedKey={sidebarInspection?.connectionId === summary.id ? sidebarInspection.key : undefined}
             onInspect={target => {
-              setSidebarInspection({ ...target, connectionId: summary.id, connectionName: summary.name });
+              const selection = target.object && !isConnected(summary.id, target.database)
+                ? { ...target, object: undefined, subtitle: '未连接' } : target;
+              setSidebarInspection({ ...selection, connectionId: summary.id, connectionName: summary.name });
               setInspectorVisible(true);
             }}
             onOpen={(database, schema, object, command) => open(summary, database, schema, object, command)}
@@ -531,6 +734,26 @@ export function App() {
       </div>
     );
   }
+
+  function connectionGroups(filtering: boolean) {
+    return Array.from(groups, ([name, entries]) => (
+      <details className="connection-group" key={name} open>
+        <summary className="group-name">
+          <ChevronDown size={12} className="group-chevron" />
+          <Folder size={12} />
+          {name}
+        </summary>
+        {entries.map(entry => (!filtering || isConnected(entry.id)) && summaryRow(entry, false, filtering))}
+      </details>
+    ));
+  }
+
+  useEffect(() => {
+    if (!showResults || !filterResults.current) return;
+    setCollapsedResults({});
+    filterResults.current.scrollTop = 0;
+    for (const group of filterResults.current.querySelectorAll('details')) group.open = true;
+  }, [objectQuery, matchCase, showResults]);
 
   return (
     <div className={`app${isProductionActive ? ' is-production-active' : ''}`}>
@@ -590,7 +813,16 @@ export function App() {
           })}
         </nav>
 
-        <aside className="connections" aria-label="连接列表">
+        <aside className="connections" aria-label="连接列表" onKeyDown={event => {
+          if (tool !== 'postgres' || event.nativeEvent.isComposing) return;
+          if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+            event.preventDefault();
+            filterInput.current?.select();
+          } else if (event.key === 'Escape' && objectFilter && !event.defaultPrevented) {
+            setObjectFilter('');
+            filterInput.current?.focus();
+          }
+        }}>
           <div className="sidebar-heading">
             <h2>{toolLabels[tool]} 连接</h2>
             <div className="controls">
@@ -610,7 +842,10 @@ export function App() {
             </div>
           )}
 
-          <div className="sidebar-content">
+          <div className="sidebar-content" hidden={showResults}>
+            {objectQuery && !showResults && visible.length > 0 && (
+              <p className="sidebar-empty" role="status">请先双击数据库进行连接，再筛选对象。</p>
+            )}
             {!ready && !error && <Skeleton rows={5} compact />}
             {ready && visible.length === 0 && <p className="sidebar-empty">{sidebarFilter ? '没有匹配的连接' : '还没有已保存的连接'}</p>}
             {error && <div className="sidebar-empty"><Button onClick={() => void refresh()}>重试读取</Button></div>}
@@ -620,19 +855,36 @@ export function App() {
                 {recent.map((item) => summaryRow(item, true))}
               </div>
             )}
-            {Array.from(groups, ([name, entries]) => (
-              <details className="connection-group" key={name} open>
-                <summary className="group-name">
-                  <ChevronDown size={12} className="group-chevron" />
-                  <Folder size={12} />
-                  {name}
-                </summary>
-                {entries.map((entry) => summaryRow(entry))}
-              </details>
-            ))}
+            {connectionGroups(false)}
           </div>
 
-          <div className="sidebar-footer"><LockKeyhole size={12} />本地加密存储</div>
+          {showResults && (
+            <div className="sidebar-content pg-filter-results" ref={filterResults} aria-label="对象筛选结果">
+              {connectionGroups(true)}
+              <p className="sidebar-empty" role="status">没有匹配的对象</p>
+            </div>
+          )}
+          {tool === 'postgres' ? (
+            <div className="sidebar-footer pg-object-filter" role="search" aria-label="对象筛选">
+              <Search size={14} aria-hidden />
+              <input ref={filterInput} aria-label="筛选对象" placeholder="筛选表、视图等对象" spellCheck={false}
+                title="按名称筛选已连接库中的对象 · Ctrl+F 聚焦 · Esc 清除"
+                value={objectFilter} onChange={event => setObjectFilter(event.target.value)}
+                onKeyDown={event => {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    const results = filterResults.current?.querySelectorAll<HTMLButtonElement>('button:has(mark)');
+                    Array.from(results ?? []).find(button => button.checkVisibility())?.focus();
+                  }
+                }} />
+              {objectFilter && <IconButton icon={X} label="清除对象筛选" size={14} onClick={() => {
+                setObjectFilter('');
+                filterInput.current?.focus();
+              }} />}
+              <IconButton icon={CaseSensitive} label="区分大小写" size={16} aria-pressed={matchCase} onClick={() => setMatchCase(value => !value)} />
+              <span title="本地加密存储"><LockKeyhole size={12} aria-label="本地加密存储" /></span>
+            </div>
+          ) : <div className="sidebar-footer"><LockKeyhole size={12} />本地加密存储</div>}
         </aside>
 
         <div
@@ -682,7 +934,15 @@ export function App() {
                   ? tab.object?.kind === 'table' || tab.command === 'browseTables' ? Table2 : tab.schema && !tab.object ? FolderTree : Database
                   : toolIcons[tab.tool];
                 const name = shortTitle(tab);
-                const menuEntries = () => tabCloseEntries(tabs.map(item => item.id), tab.id, closeTabs);
+                const table = tab.type === 'connection' && tab.tool === 'postgres' && tab.object?.kind === 'table' ? tab.object : undefined;
+                const database = tab.type === 'connection' && tab.tool === 'postgres' ? tab.database : undefined;
+                const menuEntries = () => [
+                  ...(table ? tableNameEntries(table) : []),
+                  ...(tab.type === 'connection' && database && isConnected(tab.summary.id, database) ? [{
+                    label: `断开数据库连接 · ${database}`, action: () => disconnectPostgres(tab.summary, database),
+                  }] : []),
+                  ...tabCloseEntries(tabs.map(item => item.id), tab.id, closeTabs),
+                ];
                 const target = tab.type === 'connection' ? [tab.summary.name, tab.database, tab.schema, tab.object?.name].filter(Boolean).join(' / ') : tabTitle(tab);
                 const duplicate = tabs.some(item => item.id !== tab.id && shortTitle(item) === name);
                 const context = duplicate && tab.type === 'connection' && tab.database
@@ -692,6 +952,10 @@ export function App() {
                     key={tab.id}
                     ref={active === tab.id ? activeTabElement : undefined}
                     className={`tab${active === tab.id ? ' active' : ''}`}
+                    data-connected={tab.type === 'connection' && tab.tool === 'postgres'
+                      ? !!tab.activated && !tab.baseDisconnected && !tab.queryLost &&
+                        (!tab.database || tab.sessionState === 'open') && isConnected(tab.summary.id, tab.database)
+                      : undefined}
                     draggable
                     onDragStart={() => setDraggingTabId(tab.id)}
                     onDragOver={event => {
@@ -719,6 +983,7 @@ export function App() {
                       title={target}
                       onContextMenu={event => tabMenu.show(event, menuEntries())}
                       onKeyDown={event => {
+                        if (table) tableNameShortcut(event, table);
                         if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
                         event.preventDefault();
                         tabMenu.open(event.currentTarget, menuEntries());
@@ -755,16 +1020,27 @@ export function App() {
             />,
           )}
 
+          {current && blocked(current) && <Notice kind="warning">正在更新连接或表，请等待操作完成后再编辑。</Notice>}
           {tabs.map((tab) => (
-            <section key={tab.id} className="work-panel" hidden={tab.id !== active} aria-label={tabTitle(tab)}>
-              {tab.type === 'form' && <ConnectionForm initial={tab.draft} onSaved={(summary) => saved(tab.id, summary)} onCancel={() => close(tab.id)} />}
-              {tab.type === 'connection' && (tab.tool === 'postgres' && tab.database === undefined
+            <section key={tab.id} className="work-panel" hidden={tab.id !== active} inert={blocked(tab)} aria-label={tabTitle(tab)}>
+              {tab.type === 'form' && <ConnectionForm initial={tab.draft} beforeSave={beforeSave} onSaved={(summary) => saved(tab.id, summary)} onCancel={() => close(tab.id)} />}
+              {tab.type === 'connection' && (tab.tool === 'postgres' && !tab.activated ? (
+                <div className="workspace-empty">
+                  <div className="empty-panel">
+                    <div className="empty-header"><Plug size={18} className="empty-tool-icon" /><h1>{tabTitle(tab)}</h1></div>
+                    <p className="empty-desc">尚未连接。打开后再加载数据库内容。</p>
+                    <Button kind="primary" onClick={() => focus(tab)}><PlugZap size={14} />打开连接</Button>
+                  </div>
+                </div>
+              ) : tab.tool === 'postgres' && tab.database === undefined
                 ? withOverviewInspection(
                   <PostgresDatabases
                     key={tab.revision}
                     summary={tab.summary}
                     onEdit={() => edit(tab.summary)}
-                    onLoaded={(names, first) => { connected(tab.summary); if (first) autoOpen(tab.summary, names); }}
+                    isConnected={database => isConnected(tab.summary.id, database)}
+                    onDisconnect={database => disconnectPostgres(tab.summary, database)}
+                    onLoaded={(names, first) => { if (first) autoOpen(tab.summary, names); }}
                     onOpen={(database) => open(tab.summary, database)}
                   />,
                   tab.id === active,
@@ -773,12 +1049,14 @@ export function App() {
                   <ConnectionWorkspace
                     key={tab.revision}
                     tabId={tab.id}
+                    baseDisconnected={tab.baseDisconnected}
+                    baseLost={tab.sessionState === 'lost'}
+                    queryRevision={tab.queryRevision}
                     summary={tab.summary}
                     database={tab.database}
                     schema={tab.schema}
                     object={tab.object}
                     command={tab.command}
-                    activated={activatedTabs.has(tab.id)}
                     sidebarInspection={tab.id === active ? sidebarInspection : undefined}
                     onNavigateSidebar={navigateSidebar}
                     clearSidebarInspection={() => setSidebarInspection(undefined)}
@@ -786,18 +1064,40 @@ export function App() {
                     initialInspectorWidth={inspectorWidth}
                     onInspectorWidthChange={setInspectorWidth}
                     revealInspector={() => setInspectorVisible(true)}
-                    active={tab.id === active}
-                    ddlRequest={tab.ddlRequest}
+                    active={tab.id === active && !blocked(tab)}
+                    tableRequest={tab.tableRequest}
                     onStatusChange={setRuntimeInfo}
                     onEdit={() => edit(tab.summary)}
                     onOpenCatalogObject={(item, action, scope) => open(tab.summary, tab.database, item?.schema ?? scope, item, action)}
-                    onDirtyChange={(dirty) => {
+                    beginTableChange={(table, target) => beginTableChange(tab, table, target)}
+                    onTableChanged={(previous, next, duplicate) => tableChanged(tab, previous, next, duplicate)}
+                    onDirtyChange={(dirty, target, lost) => {
+                      if (!!tab.queryLost !== !!lost) {
+                        setTabs(items => items.map(item => item.id === tab.id && item.type === 'connection'
+                          ? { ...item, queryLost: !!lost } : item));
+                      }
+                      if (target) queryTargets.current.set(tab.id, target);
+                      else queryTargets.current.delete(tab.id);
                       if (dirty) dirtyTabs.current.add(tab.id);
                       else dirtyTabs.current.delete(tab.id);
                     }}
                     onBeforeDisconnect={(action) => afterDiscard(dirtyTabs.current.has(tab.id), action)}
-                    onConnected={() => connected(tab.summary)}
-                    onDisconnected={() => setStatus(`已断开 ${tab.summary.name}`)}
+                    onConnected={() => {
+                      connected(tab.summary);
+                      if (tab.tool === 'postgres') setTabs(items => items.map(item =>
+                        item.type === 'connection' && item.id === tab.id ? { ...item, sessionState: 'open', baseDisconnected: false } : item));
+                    }}
+                    onSessionLost={() => {
+                      const keepQuery = queryTargets.current.has(tab.id);
+                      setTabs(items => items.map(item => item.type === 'connection' && item.id === tab.id && item.activated
+                        ? { ...item, sessionState: 'lost', baseDisconnected: keepQuery } : item));
+                      toast.error(`${tab.summary.name} / ${tab.database} 工作区连接已断开，请核对未完成的操作。`);
+                    }}
+                    onDisconnected={() => {
+                      setStatus(`已断开 ${tab.summary.name}`);
+                      if (tab.tool === 'postgres') setTabs(items => items.map(item =>
+                        item.type === 'connection' && item.id === tab.id ? disconnectedTab(item) : item));
+                    }}
                   />
                 ))}
             </section>
@@ -826,8 +1126,9 @@ export function App() {
         </div>
         <div className="statusbar-right">
           <span>
-            <i className={`status-dot ${ready ? 'ready' : error ? 'error' : ''}`} />
-            {ready ? `${summaries.length} 个本地连接` : '本地连接'}
+            <i className={`status-dot ${error ? 'error' : ready && (tool !== 'postgres' || connectedCount) ? 'ready' : ''}`} />
+            {ready && tool === 'postgres' && `已连接 ${connectedCount} 个数据库 · `}
+            {ready ? `${summaries.length} 个本地配置` : '本地配置'}
           </span>
         </div>
       </footer>
@@ -838,11 +1139,11 @@ export function App() {
 
       {discardAction && (
         <Confirm
-          title="丢弃未提交的修改？"
-          text="未保存的 SQL、数据草稿和未提交的事务可能丢失。"
-          confirmLabel="丢弃并继续"
+          title={discardAction.disconnect ? `断开「${discardAction.disconnect}」下的所有数据库？` : '丢弃未提交的修改？'}
+          text="未保存的 SQL、数据草稿和未提交的事务可能丢失。正在进行的导入、导出或表操作可能被中断，请先确认操作结果。"
+          confirmLabel={discardAction.disconnect ? '断开所有数据库' : '丢弃并继续'}
           onCancel={() => setDiscardAction(undefined)}
-          onConfirm={() => { setDiscardAction(undefined); discardAction(); }}
+          onConfirm={() => { setDiscardAction(undefined); discardAction.run(); }}
         />
       )}
       {confirm && (
@@ -859,7 +1160,7 @@ export function App() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         connections={summaries}
-        activeDatabase={activeDatabase && activeDatabase.database ? { summary: activeDatabase.summary, database: activeDatabase.database } : undefined}
+        activeDatabase={activeDatabase && activeDatabase.database ? { summary: activeDatabase.summary, database: runtimeInfo.database ?? activeDatabase.database } : undefined}
         onOpenConnection={summary => open(summary)}
         onOpenObject={(summary, db, obj) => open(summary, db, obj.schema, obj)}
         onNewConnection={create}
@@ -876,36 +1177,44 @@ export function App() {
 
 function ConnectionWorkspace({
   tabId,
+  baseDisconnected,
+  baseLost,
+  queryRevision,
   summary,
   database,
   schema,
   object,
   command,
-  activated,
   inspectorVisible,
   initialInspectorWidth,
   onInspectorWidthChange,
   revealInspector,
   active,
-  ddlRequest,
+  tableRequest,
   onStatusChange,
   onEdit,
   onConnected,
+  onSessionLost,
   onDisconnected,
   onDirtyChange,
   onBeforeDisconnect,
+  beginTableChange,
+  onTableChanged,
   onOpenCatalogObject,
   sidebarInspection,
   onNavigateSidebar,
   clearSidebarInspection,
 }: {
   tabId: string;
+  baseDisconnected?: boolean;
+  baseLost: boolean;
+  onSessionLost: () => void;
+  queryRevision?: number;
   summary: ConnectionSummary;
   database?: string;
   schema?: string;
   object?: PgTreeObject;
   command?: WorkspaceCommand;
-  activated: boolean;
   onEdit: () => void;
   onConnected: () => void;
   onDisconnected: () => void;
@@ -914,20 +1223,25 @@ function ConnectionWorkspace({
   onNavigateSidebar: (schema: string, name: string, kind: PgTreeObject['kind'], identity?: string) => void;
   clearSidebarInspection: () => void;
   onOpenCatalogObject: (object?: PgTreeObject, command?: TableCommand, schema?: string) => void;
-  onDirtyChange: (dirty: boolean) => void;
+  onDirtyChange: (dirty: boolean, queryDatabase?: string, queryLost?: boolean) => void;
   onBeforeDisconnect: (action: () => void) => void;
+  beginTableChange: (table?: PgTreeObject, target?: PgTreeObject) => (() => void) | undefined;
+  onTableChanged: (previous: PgTreeObject | undefined, next: PgTreeObject | undefined, duplicate: boolean) => void;
   inspectorVisible: boolean;
   initialInspectorWidth: number;
   onInspectorWidthChange: (width: number) => void;
   revealInspector: () => void;
   active: boolean;
-  ddlRequest?: number;
+  tableRequest?: TableRequest;
 }) {
   const [session, setSession] = useState<{ id: string; readOnly: boolean } | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [working, setWorking] = useState(false);
   const request = useRequest();
   const sessionId = useRef<string | null>(null);
+  const lostWhileOpening = useRef<Set<string> | undefined>(undefined);
+  const notifyLoss = useRef(onSessionLost);
+  useEffect(() => { notifyLoss.current = onSessionLost; }, [onSessionLost]);
   const mounted = useRef(true);
   const commands = useContextMenu('连接操作');
 
@@ -936,11 +1250,29 @@ function ConnectionWorkspace({
     if (sessionId.current && window.desktop) void window.desktop.close(sessionId.current).catch(() => undefined);
   }, []);
 
+  useEffect(() => {
+    if (summary.tool !== 'postgres') return;
+    return bridge().onPostgresSessionLost(lost => {
+      lostWhileOpening.current?.add(lost);
+      if (sessionId.current !== lost) return;
+      sessionId.current = null;
+      setConfirm(false);
+      notifyLoss.current();
+    });
+  }, [summary.tool]);
+
   function connect() {
     void request.execute(async (id) => {
-      const opened = await bridge().open(summary.id, id, database, object?.schema ?? schema);
-      if (!mounted.current) await bridge().close(opened.id);
-      return opened;
+      const losses = new Set<string>();
+      lostWhileOpening.current = losses;
+      try {
+        const opened = await bridge().open(summary.id, id, database, object?.schema ?? schema);
+        if (losses.has(opened.id)) throw new Error('工作区连接已中断，请重新连接。');
+        if (!mounted.current) await bridge().close(opened.id);
+        return opened;
+      } finally {
+        lostWhileOpening.current = undefined;
+      }
     }, (opened) => {
       sessionId.current = opened.id;
       setSession(opened);
@@ -949,10 +1281,9 @@ function ConnectionWorkspace({
   }
 
   useEffect(() => {
-    if (database !== undefined && activated && !session && !request.pending && !request.error) {
-      connect();
-    }
-  }, [database, activated]);
+    if (database === undefined || request.pending) return;
+    if (!session || ((baseDisconnected || baseLost) && tableRequest)) connect();
+  }, [database, tableRequest]);
 
   function disconnect() {
     if (!session) return;
@@ -1029,17 +1360,19 @@ function ConnectionWorkspace({
           <Notice kind="error" inline>{request.error}</Notice>
         </div>
       )}
-      {!session && (
+      {(!session || (baseLost && !baseDisconnected)) && (
         <div className="workspace-empty">
           <div className="empty-panel">
             <div className="empty-header">
               <Plug size={18} className="empty-tool-icon" />
               <h1>{request.pending ? '正在连接…' : '连接已断开'}</h1>
             </div>
-            <p className="empty-desc">{request.pending ? '正在等待服务响应。' : '连接服务后可在此工作区浏览和操作数据。'}</p>
+            <p className="empty-desc">{request.pending ? '正在等待服务响应。' : baseLost
+              ? '当前工作区连接异常中断。请核对事务及写入结果，重新连接不会自动重试写入。'
+              : '连接服务后可在此工作区浏览和操作数据。'}</p>
             {!request.pending && (
               <div className="controls">
-                <Button kind="primary" onClick={connect}><PlugZap size={14} />{request.error ? '重试连接' : '打开连接'}</Button>
+                <Button kind="primary" onClick={connect}><PlugZap size={14} />{request.error ? '重试连接' : baseLost ? '重新连接' : '打开连接'}</Button>
               </div>
             )}
           </div>
@@ -1059,14 +1392,21 @@ function ConnectionWorkspace({
           onStatusChange={onStatusChange}
           connectionName={summary.name}
           onOpenCatalogObject={onOpenCatalogObject}
+          beginTableChange={beginTableChange}
+          onTableChanged={onTableChanged}
           visibleDatabases={summary.visibleDatabases}
           inspectorVisible={inspectorVisible}
           initialInspectorWidth={initialInspectorWidth}
           onInspectorWidthChange={onInspectorWidthChange}
           revealInspector={revealInspector}
           active={active}
-          ddlRequest={ddlRequest}
-          connectionTools={connectionTools}
+          tableRequest={tableRequest}
+          baseDisconnected={baseDisconnected}
+          baseLost={baseLost}
+          queryRevision={queryRevision}
+          connectionTools={baseDisconnected
+            ? <Button size="sm" disabled={request.pending} onClick={connect}><PlugZap size={14} />重新连接 {database}</Button>
+            : connectionTools}
           sidebarInspection={sidebarInspection}
           onNavigateSidebar={onNavigateSidebar}
           clearSidebarInspection={clearSidebarInspection}
@@ -1088,13 +1428,16 @@ function ConnectionWorkspace({
   );
 }
 
-function PostgresDatabases({ summary, onEdit, onLoaded, onOpen }: {
+function PostgresDatabases({ summary, isConnected, onDisconnect, onEdit, onLoaded, onOpen }: {
   summary: ConnectionSummary;
+  isConnected: (database: string) => boolean;
+  onDisconnect: (database: string) => void;
   onEdit: () => void;
   onLoaded: (names: string[], first: boolean) => void;
   onOpen: (database: string) => void;
 }) {
   const request = useRequest();
+  const menu = useContextMenu('数据库操作');
   const [databases, setDatabases] = useState<string[]>();
   const [filter, setFilter] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -1159,6 +1502,7 @@ function PostgresDatabases({ summary, onEdit, onLoaded, onOpen }: {
           <Notice kind="error" inline>{request.error}</Notice>
         </div>
       )}
+      {menu.element}
       <div className="scroll pg-overview" aria-label="数据库列表" aria-busy={request.pending}>
         {request.pending && <Skeleton rows={5} />}
         {!request.pending && !request.error && shown.length === 0 && (
@@ -1168,7 +1512,16 @@ function PostgresDatabases({ summary, onEdit, onLoaded, onOpen }: {
           <ul className="pg-overview-list">
             {shown.map((database, idx) => (
               <li key={database} className={idx === selectedIndex ? 'is-focused' : undefined}>
-                <button type="button" onClick={() => onOpen(database)}>
+                <button type="button" data-connected={isConnected(database)}
+                  title={`${database} · ${isConnected(database) ? '已连接' : '未连接'} · 双击打开 · Ctrl+C 复制数据库名`}
+                  onKeyDown={event => copyShortcut(event, [nameEntry(database, '复制数据库名')])}
+                  onClick={event => event.detail === 0 ? onOpen(database) : setSelectedIndex(idx)}
+                  onDoubleClick={() => onOpen(database)}
+                  onContextMenu={event => menu.show(event, [
+                    nameEntry(database, '复制数据库名'),
+                    ...(isConnected(database) ? [{ label: '断开连接', action: () => onDisconnect(database) }] : []),
+                    { label: '打开工作区', action: () => onOpen(database) },
+                  ])}>
                   <Database size={15} aria-hidden />
                   <span>{database}</span>
                   <ArrowUpRight size={14} aria-hidden />

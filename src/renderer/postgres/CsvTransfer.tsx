@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Download, FileUp, Sparkles, Square, Trash2 } from 'lucide-react';
 import { parseCsv, type CsvDelimiter } from '../../shared/csv';
 import { bridge, Button, CheckBox, errorMessage, Field, Notice, runAction, Table, toast, useRequest } from '../ui';
@@ -9,7 +9,7 @@ type Encoding = 'utf-8' | 'gb18030';
 type ImportColumn = { name: string; type: string; generated: string; identity: string };
 type ImportResult = { inserted: number; failed?: { line: number; message: string } };
 
-export function CsvTransfer({ sessionId, object, criteria, visibleColumns, readOnly, onImported, initialMode }: {
+export function CsvTransfer({ sessionId, object, criteria, visibleColumns, readOnly, onImported, initialMode, onBusyChange, onDraftChange }: {
   initialMode?: 'import' | 'export';
   sessionId: string;
   object: DbObject;
@@ -17,10 +17,18 @@ export function CsvTransfer({ sessionId, object, criteria, visibleColumns, readO
   visibleColumns?: string[];
   readOnly: boolean;
   onImported: () => void;
+  onBusyChange: (busy: boolean) => void;
+  onDraftChange: (dirty: boolean) => void;
 }) {
   const request = useRequest();
+  const [exportBusy, setExportBusy] = useState(false);
+  const busy = request.pending || exportBusy;
+  useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
+  useEffect(() => () => onBusyChange(false), [onBusyChange]);
   const [mode, setMode] = useState<'export' | 'import'>(initialMode ?? 'export');
   const [file, setFile] = useState<{ name: string; text: string }>();
+  useEffect(() => { onDraftChange(!!file); }, [file, onDraftChange]);
+  useEffect(() => () => onDraftChange(false), [onDraftChange]);
   const [columns, setColumns] = useState<ImportColumn[]>();
   const [encoding, setEncoding] = useState<Encoding>('utf-8');
   const [delimiter, setDelimiter] = useState<CsvDelimiter>(',');
@@ -109,11 +117,11 @@ export function CsvTransfer({ sessionId, object, criteria, visibleColumns, readO
   return (
     <div className="pg-detail-scroll pg-transfer">
       <div className="pg-commandbar" aria-label="CSV 操作">
-        <Button aria-pressed={activeMode === 'export'} disabled={request.pending} onClick={() => { clearFeedback(); setMode('export'); }}>
+        <Button aria-pressed={activeMode === 'export'} disabled={busy} onClick={() => { clearFeedback(); setMode('export'); }}>
           <Download size={14} aria-hidden />导出 CSV
         </Button>
         {mayImport && (
-          <Button aria-pressed={activeMode === 'import'} disabled={request.pending} onClick={() => { clearFeedback(); setMode('import'); }}>
+          <Button aria-pressed={activeMode === 'import'} disabled={busy} onClick={() => { clearFeedback(); setMode('import'); }}>
             <FileUp size={14} aria-hidden />导入 CSV
           </Button>
         )}
@@ -124,7 +132,7 @@ export function CsvTransfer({ sessionId, object, criteria, visibleColumns, readO
       {message && <Notice kind="success">{message}</Notice>}
 
       {activeMode === 'export' ? (
-        <TableExport sessionId={sessionId} object={object} criteria={criteria} visibleColumns={visibleColumns} />
+        <TableExport sessionId={sessionId} object={object} criteria={criteria} visibleColumns={visibleColumns} onBusyChange={setExportBusy} />
       ) : (
         <div className="pg-import-stack">
           <div className="pg-form-grid">
@@ -163,8 +171,8 @@ export function CsvTransfer({ sessionId, object, criteria, visibleColumns, readO
               <div className="pane-heading">
                 <h2>列映射（已匹配 {mapping.length} / {columns?.length ?? 0}）</h2>
                 <div className="controls">
-                  <Button size="sm" onClick={autoMatchColumns}><Sparkles size={12} />自动匹配同名列</Button>
-                  <Button size="sm" onClick={clearMappings}><Trash2 size={12} />清空映射</Button>
+                  <Button size="sm" onClick={autoMatchColumns} disabled={busy}><Sparkles size={12} />自动匹配同名列</Button>
+                  <Button size="sm" onClick={clearMappings} disabled={busy}><Trash2 size={12} />清空映射</Button>
                 </div>
               </div>
 

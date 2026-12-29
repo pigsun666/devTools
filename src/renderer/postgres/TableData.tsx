@@ -27,7 +27,8 @@ import {
 } from 'lucide-react';
 import { parseCsv } from '../../shared/csv';
 import { useContextMenu } from '../ContextMenu';
-import { bridge, Button, Confirm, IconButton, json, Notice, runAction, Skeleton, toast, useRequest } from '../ui';
+import { copyTableName } from './TableMenu';
+import { Button, Confirm, copyText, IconButton, json, Notice, runAction, Skeleton, toast, useRequest } from '../ui';
 import { emptyCriteria, filterOperators, relation, type Criteria, type DbObject, type Filter, type Rows } from './types';
 
 const pageSize = 100;
@@ -120,9 +121,14 @@ export function TableData({ sessionId, object, readOnly, openTransfer, onDirty, 
     });
   }
 
+  const loadedSession = useRef(sessionId);
   useEffect(() => {
-    if (visible && !result && !request.error) load();
-  }, [visible]);
+    if (!visible || request.pending) return;
+    if (loadedSession.current !== sessionId) {
+      loadedSession.current = sessionId;
+      if (!editing) load(page, offsets[page]);
+    } else if (!result && !request.error) load();
+  }, [visible, sessionId, request.pending]);
   useEffect(() => { onBusyChange(request.pending); }, [request.pending]);
   useEffect(() => () => onBusyChange(false), []);
   useEffect(() => { onDirty(changed || !!edit); }, [changed, edit]);
@@ -216,23 +222,16 @@ export function TableData({ sessionId, object, readOnly, openTransfer, onDirty, 
       },
       {
         label: '复制单元格值',
-        action: () => {
-          void bridge().writeClipboard(val ?? '').then(
-            () => toast.success('已复制单元格值'),
-            () => toast.error('无法写入剪贴板'),
-          );
-        },
+        action: () => copyText(val ?? '', '已复制单元格值'),
       },
+      ...(object.kind === 'table' ? [{ label: '复制表名', action: () => copyTableName(object) }] : []),
       {
         label: '复制整行为 INSERT 语句',
         action: () => {
           const colsSql = visibleColumns.map(quoteIdent).join(', ');
           const valsSql = visibleColumns.map(col => sqlLiteral(valueAt(row, col))).join(', ');
           const sql = `INSERT INTO ${quoteIdent(object.schema)}.${quoteIdent(object.name)} (${colsSql}) VALUES (${valsSql});`;
-          void bridge().writeClipboard(sql).then(
-            () => toast.success('已复制 INSERT 语句'),
-            () => toast.error('无法写入剪贴板'),
-          );
+          copyText(sql, '已复制 INSERT 语句');
         },
       },
       {
@@ -394,7 +393,7 @@ export function TableData({ sessionId, object, readOnly, openTransfer, onDirty, 
     load(0, 0, next);
   }
 
-  async function copy() {
+  function copy() {
     if (!active) return;
     const picked = rows.filter((row) => visibleColumns.some((column) => inRange(row, column)));
     const text = picked.map((row) => visibleColumns.filter((column) => inRange(row, column))
@@ -402,12 +401,7 @@ export function TableData({ sessionId, object, readOnly, openTransfer, onDirty, 
         const value = valueAt(row, column) ?? '';
         return /[\r\n\t"]/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value;
       }).join('\t')).join('\n');
-    try {
-      await navigator.clipboard.writeText(text);
-      toast.success('已复制所选单元格');
-    } catch {
-      toast.error('无法写入剪贴板');
-    }
+    copyText(text, '已复制所选单元格');
   }
 
   function paste(text: string) {
@@ -451,6 +445,7 @@ export function TableData({ sessionId, object, readOnly, openTransfer, onDirty, 
     <div className="pg-table-data pane">
       <div className="pg-commandbar toolbar" role="group" aria-label="表数据工具栏">
         <div className="command-group">
+          {object.kind === 'table' && <IconButton icon={Copy} label="复制表名" onClick={() => copyTableName(object)} />}
           {toolItems.map(({ id, label, icon: Icon, count }) => (
             <Button
               key={id}
@@ -467,7 +462,7 @@ export function TableData({ sessionId, object, readOnly, openTransfer, onDirty, 
           ))}
         </div>
         <div className="command-group">
-          <IconButton icon={Copy} label="复制" disabled={recordView || !active} onClick={() => void copy()} />
+          <IconButton icon={Copy} label="复制" disabled={recordView || !active} onClick={copy} />
           <IconButton icon={Clipboard} label="粘贴" disabled={recordView || !active || !writable || request.pending} onClick={() => void navigator.clipboard.readText()
             .then(paste).catch(() => toast.info('请使用系统粘贴快捷键'))} />
           <IconButton
@@ -641,7 +636,7 @@ export function TableData({ sessionId, object, readOnly, openTransfer, onDirty, 
           }}
           onKeyDown={(event) => {
             if ((event.metaKey || event.ctrlKey) && event.key === 'c' && !(event.target instanceof HTMLInputElement)) {
-              event.preventDefault(); void copy();
+              event.preventDefault(); copy();
             }
           }}
         >
@@ -737,9 +732,7 @@ export function TableData({ sessionId, object, readOnly, openTransfer, onDirty, 
               <strong>{inspectorCell.column}</strong>
               {isJson && <span className="data-type">JSON</span>}
               <span className="spacer" />
-              <IconButton icon={Copy} label="复制内容" onClick={() => {
-                void bridge().writeClipboard(formatted).then(() => toast.success('已复制完整内容'));
-              }} />
+              <IconButton icon={Copy} label="复制内容" onClick={() => copyText(formatted, '已复制完整内容')} />
               <IconButton icon={X} label="关闭单元格详情" onClick={() => setInspectorCell(undefined)} />
             </div>
             <pre className="code-block compact">{formatted}</pre>

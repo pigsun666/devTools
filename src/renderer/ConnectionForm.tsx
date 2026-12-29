@@ -6,8 +6,9 @@ import {
 } from '../shared/contracts';
 import { bridge, Button, CheckBox, environments, errorMessage, Field, Notice, toolLabels, useRequest } from './ui';
 
-export function ConnectionForm({ initial, onSaved, onCancel }: {
+export function ConnectionForm({ initial, beforeSave, onSaved, onCancel }: {
   initial: Connection;
+  beforeSave: (id: string) => (() => void) | undefined;
   onSaved: (summary: ConnectionSummary) => void;
   onCancel: () => void;
 }) {
@@ -51,6 +52,9 @@ export function ConnectionForm({ initial, onSaved, onCancel }: {
     <header className="work-heading"><div><h1>{initial.id ? '编辑连接' : '新建连接'}</h1><p>{toolLabels[tool]}</p></div></header>
     <form className="form" onSubmit={(event) => {
       event.preventDefault();
+      if (!editable) return;
+      const release = draft.id ? beforeSave(draft.id) : undefined;
+      if (draft.id && !release) return;
       setSaveError('');
       setSaving(true);
       void Promise.resolve().then(() => bridge().save({
@@ -58,7 +62,7 @@ export function ConnectionForm({ initial, onSaved, onCancel }: {
         visibleDatabases: draft.visibleDatabases && [...new Set(draft.visibleDatabases.map(name => name.trim()).filter(Boolean))],
         autoOpenDatabases: draft.autoOpenDatabases && [...new Set(draft.autoOpenDatabases.map(name => name.trim()).filter(Boolean))],
       })).then(onSaved)
-        .catch((error) => setSaveError(errorMessage(error))).finally(() => setSaving(false));
+        .catch((error) => setSaveError(errorMessage(error))).finally(() => { release?.(); setSaving(false); });
     }}>
       <h2 className="wide">连接信息</h2>
       {input('name', '连接名称', { required: true, placeholder: '例如：本地开发', autoFocus: true })}

@@ -1,86 +1,8 @@
 import { Fragment } from 'react';
+import { keywords, statementAt, tokenize } from '../../shared/pg-sql';
 import { canBrowse, kinds, type DbObject } from './types';
 
-const pattern = /\/\*|--[^\r\n]*|\$[A-Za-z_][A-Za-z_0-9]*\$|\$\$|[eE]'|'|"|;|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z_0-9]*\b/g;
-const keywords = new Set(`SELECT FROM WHERE AS WITH RECURSIVE AND OR NOT NULL IS IN EXISTS ORDER BY ASC DESC
-LIMIT OFFSET GROUP HAVING DISTINCT UNION ALL EXCEPT INTERSECT JOIN LEFT RIGHT OUTER INNER FULL CROSS ON
-INSERT INTO VALUES RETURNING UPDATE SET DELETE CREATE TABLE VIEW MATERIALIZED FUNCTION PROCEDURE TYPE INDEX
-PRIMARY KEY FOREIGN REFERENCES UNIQUE CHECK ALTER DROP ADD COLUMN CONSTRAINT DEFAULT TRUE FALSE CAST CASE WHEN
-THEN ELSE END BEGIN COMMIT ROLLBACK EXPLAIN ANALYZE WINDOW OVER PARTITION USING LATERAL
-DO TRUNCATE HAVING FETCH NEXT ROWS ONLY NULLS FIRST LAST BETWEEN ILIKE LIKE`.split(/\s+/));
-
-interface Token { start: number; end: number; kind: 'comment' | 'string' | 'number' | 'keyword' | 'semicolon' | 'plain' }
-function tokenize(sql: string): Token[] {
-  const regex = new RegExp(pattern.source, 'g');
-  const tokens: Token[] = [];
-  for (const match of (function* () {
-    let next;
-    while ((next = regex.exec(sql))) yield next;
-  })()) {
-    const value = match[0];
-    const start = match.index;
-    let kind: Token['kind'] = 'plain';
-    if (value.startsWith('--')) kind = 'comment';
-    else if (value === '/*') {
-      kind = 'comment';
-      let depth = 1;
-      while (regex.lastIndex < sql.length && depth > 0) {
-        const marker = sql.slice(regex.lastIndex, regex.lastIndex + 2);
-        if (marker === '/*') depth++;
-        if (marker === '*/') depth--;
-        regex.lastIndex += marker === '/*' || marker === '*/' ? 2 : 1;
-      }
-    } else if (value.startsWith('$')) {
-      kind = 'string';
-      const close = sql.indexOf(value, regex.lastIndex);
-      regex.lastIndex = close < 0 ? sql.length : close + value.length;
-    } else if (value.endsWith("'") || value === '"') {
-      kind = 'string';
-      const delimiter = value.at(-1);
-      while (regex.lastIndex < sql.length) {
-        const char = sql[regex.lastIndex++];
-        if (char === '\\' && value.length === 2) regex.lastIndex++;
-        if (char === delimiter) {
-          if (sql[regex.lastIndex] !== delimiter) break;
-          regex.lastIndex++;
-        }
-      }
-      regex.lastIndex = Math.min(sql.length, regex.lastIndex);
-    } else if (value === ';') kind = 'semicolon';
-    else if (/^\d/.test(value)) kind = 'number';
-    else if (keywords.has(value.toUpperCase())) kind = 'keyword';
-    tokens.push({ start, end: regex.lastIndex, kind });
-  }
-  return tokens;
-}
-
-export function statementRange(sql: string, cursor: number) {
-  let start = 0;
-  for (const token of tokenize(sql)) {
-    if (token.kind !== 'semicolon') continue;
-    if (token.start >= cursor) return { start, end: token.start };
-    if (cursor === token.end && sql.slice(start, token.start).trim()) return { start, end: token.end };
-    start = token.end;
-  }
-  return { start, end: sql.length };
-}
-
-export function statementAt(sql: string, cursor: number) {
-  const { start, end } = statementRange(sql, cursor);
-  return sql.slice(start, end).trim();
-}
-
-export function statementCount(sql: string) {
-  let count = 0;
-  let start = 0;
-  const meaningful = (from: number, to: number) => tokenize(sql.slice(from, to)).some(token => token.kind !== 'comment');
-  for (const token of tokenize(sql)) {
-    if (token.kind !== 'semicolon') continue;
-    if (meaningful(start, token.start)) count++;
-    start = token.end;
-  }
-  return count + Number(meaningful(start, sql.length));
-}
+export { statementAt, statementCount, statementRange } from '../../shared/pg-sql';
 
 export type SuggestionColumn = { name: string; type: string; schema: string; relation: string };
 type Reference = { schema: string; name: string; alias: string };

@@ -8,11 +8,12 @@ const steps = ['范围与格式', '文件与字段', '核对并导出'];
 type Column = { name: string; type: string };
 type ColumnMode = 'visible' | 'all' | 'custom';
 
-export function TableExport({ sessionId, object, criteria, visibleColumns }: {
+export function TableExport({ sessionId, object, criteria, visibleColumns, onBusyChange }: {
   sessionId: string;
   object: DbObject;
   criteria: Criteria;
   visibleColumns?: string[];
+  onBusyChange: (busy: boolean) => void;
 }) {
   const metadata = useRequest();
   const destinationRequest = useRequest();
@@ -35,6 +36,8 @@ export function TableExport({ sessionId, object, criteria, visibleColumns }: {
   const scopeName = scope === 'all' ? '全部记录' : '当前筛选结果';
   const order = criteria.sort.map(sort => sort.column + (sort.direction === 'asc' ? ' ↑' : ' ↓')).join('、');
   const busy = destinationRequest.pending || request.pending;
+  useEffect(() => { onBusyChange(busy || metadata.pending); }, [busy, metadata.pending, onBusyChange]);
+  useEffect(() => () => onBusyChange(false), [onBusyChange]);
 
   function loadColumns() {
     void metadata.execute(id => runAction<{ columns: Column[] }>(sessionId, 'completionColumns',

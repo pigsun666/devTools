@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { DesktopBridge } from './shared/contracts';
+import type { DesktopBridge, PostgresSessionInfo } from './shared/contracts';
 
 type Response<T> = { ok: true; data: T } | { ok: false; error: string };
 
@@ -8,6 +8,11 @@ async function call<T>(channel: keyof DesktopBridge, ...args: unknown[]): Promis
   if (!reply.ok) throw new Error(reply.error);
   return reply.data;
 }
+
+const sessionLostListeners = new Set<(sessionId: string) => void>();
+ipcRenderer.on('workbench:postgresSessionLost', (_event, sessionId: string) => {
+  for (const listener of sessionLostListeners) listener(sessionId);
+});
 
 const bridge: DesktopBridge = {
   platform: process.platform,
@@ -24,6 +29,15 @@ const bridge: DesktopBridge = {
     ipcRenderer.on('workbench:tableExportProgress', receive);
     return () => { ipcRenderer.removeListener('workbench:tableExportProgress', receive); };
   },
+  onPostgresSessionsChanged: (listener) => {
+    const receive = (_event: Electron.IpcRendererEvent, sessions: PostgresSessionInfo[]) => listener(sessions);
+    ipcRenderer.on('workbench:postgresSessionsChanged', receive);
+    return () => { ipcRenderer.removeListener('workbench:postgresSessionsChanged', receive); };
+  },
+  onPostgresSessionLost: (listener) => {
+    sessionLostListeners.add(listener);
+    return () => { sessionLostListeners.delete(listener); };
+  },
   importConnections: () => call('importConnections'),
   exportConnections: () => call('exportConnections'),
   postgresCatalog: (id, database, action, input, requestId) => call('postgresCatalog', id, database, action, input, requestId),
@@ -33,6 +47,9 @@ const bridge: DesktopBridge = {
   remove: (id) => call('remove', id),
   test: (connection, requestId) => call('test', connection, requestId),
   listPostgresDatabases: (id, requestId) => call('listPostgresDatabases', id, requestId),
+  connectPostgresDatabase: (id, database, requestId) => call('connectPostgresDatabase', id, database, requestId),
+  disconnectPostgresDatabase: (id, database) => call('disconnectPostgresDatabase', id, database),
+  disconnectPostgresConnection: id => call('disconnectPostgresConnection', id),
   open: (id, requestId, database, schema) => call('open', id, requestId, database, schema),
   run: (sessionId, action, input, requestId) => call('run', sessionId, action, input, requestId),
   cancel: (requestId) => call('cancel', requestId),
