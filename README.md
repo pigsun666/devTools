@@ -110,12 +110,28 @@ docker compose -f compose.test.yml down -v
 - 在 Windows 或 macOS 安装 NSIS 3，确保 `makensis` 位于 PATH 中，或设置 `MAKENSIS` 指向可执行文件。运行 `npm run make:win` 生成 Windows x64 安装包。产物位于 `out/make`。
 - Windows 原生 `npm run make` 使用 Squirrel。签名构建可手动运行 [Desktop installers](https://github.com/pigsun666/devTools/actions/workflows/desktop.yml)，选择签名选项并事先配置各平台签名凭据。手动构建仅上传工作流产物。
 
-按版本发布时，同步更新 `package.json` 和 `package-lock.json` 中的版本，在 `releases/v版本号.md` 写入发行说明。提交后将匹配的 `v主版本.次版本.修订号` 标签推送到 GitHub。工作流在集成测试和三平台安装验证通过后，将三个安装包和 `SHA256SUMS.txt` 发布到对应的 GitHub Release。安装包不进入源码历史。
+### 什么时候会打包
 
-如果标签构建因工作流错误而失败，可修复工作流，并在推送到 `main` 的提交说明中加入 `[retry-release]`。重试会检查当前版本标签，除工作流和 README 外，所有文件都必须与标签相同。流程不会移动标签或覆盖已发布版本。
+| 触发方式 | 执行内容 |
+| --- | --- |
+| 提交或更新 PR、正常推送到 `main` | 运行 `integration`，包括类型检查、工作流测试、应用编译、单元测试和集成测试。跳过安装包构建 |
+| 手动运行 [Desktop installers](https://github.com/pigsun666/devTools/actions/workflows/desktop.yml) | 构建和验证三平台安装包，仅上传到 Actions，可选签名 |
+| 推送匹配版本的 `v主版本.次版本.修订号` 标签 | 构建和验证三平台安装包，检查通过后自动创建 GitHub Release |
 
-若相同源码的三个安装包已由本仓库的主分支或对应版本标签构建，可在重试提交中同时加入 `[reuse-installers]`。工作流只复用来源可核对、尚未过期的安装包，重新运行集成测试和 Windows 安装、启动、卸载验证。若有安装包缺失，去掉此标记重新构建。
+发布前同步更新 `package.json` 和 `package-lock.json` 的版本，写好 `releases/v版本号.md`。将这些文件提交到 `main`，再给该提交打标签并推送标签。工作流先检查版本与发行说明，再并行构建 Windows x64、Intel Mac 和 Apple 芯片版。Windows 包生成后立即开始安装、启动、重装和卸载测试。
 
-在 `main` 上单独使用 `[reuse-installers]` 可以在打标签前复测已有安装包，不会发布版本。这时允许调整未打包的 Windows 安装测试脚本。复测交叉构建的 Apple 芯片版时同时加上 `[cross-arm64]`。正式推送版本标签仍会重新打包并验证。
+发布时，工作流生成并核对 `SHA256SUMS.txt`，随后上传三个安装包及清单，并将四个文件的大小和 SHA-256 与 GitHub 的附件记录逐一核对。日常发版无需再把三个包下载到本地。用户下载后的校验方法见[校验下载](#校验下载)。
 
-如果 GitHub 的 Apple 芯片构建机持续无可用容量，可以在版本提交或重试提交中加入 `[cross-arm64]`。工作流会在 Intel Mac 上交叉构建 ARM64 磁盘映像，检查应用和辅助程序的架构、签名完整性，再与同版本 Intel 包中的应用代码逐字节比对，并运行桌面测试。发布页会注明该版本未经 Apple 芯片原生启动测试。默认使用原生构建机。
+### Apple 芯片构建机排队
+
+工作流优先在 Apple 芯片设备上构建和启动测试。原生任务会单独出现在 Actions 的 **Build desktop installer** 中。默认排队 180 秒仍未分配机器时，主流程会请求取消该任务，确认未执行后自动改用 Intel Mac 交叉构建。可以在仓库的 Actions 变量 `ARM64_QUEUE_SECONDS` 中设置等待秒数（1–900）。已分配机器的构建不受这个排队时限影响。编译、签名或测试失败会阻止发布。
+
+交叉构建会校验 DMG、版本、ARM64 架构和签名完整性，逐字节比对应用代码，再用 Intel 启动程序运行同一份代码的桌面测试。发布页会注明该版本未经 Apple 芯片设备原生启动测试。需要直接交叉构建时，可在打标签的提交或重试提交中加入 `[cross-arm64]`。
+
+### 失败后重试
+
+- 如果标签构建因工作流错误而失败，可修复工作流，并在推送到 `main` 的提交说明中加入 `[retry-release]`。除工作流和 README 外，所有文件都必须与当前版本标签相同。流程不会移动标签或覆盖已发布版本。
+- 若同一份源码已有三个安装包，在重试提交中同时加入 `[reuse-installers]`。工作流只复用本仓库主分支或对应标签产生、来源可核对且未过期的包，优先复用原生 ARM64 包，其次查找交叉构建包。集成测试和 Windows 安装验证会重新运行。若有安装包缺失，去掉复用标记重新构建。
+- 在 `main` 上单独使用 `[reuse-installers]` 可以复测已有安装包，不会发布版本。这时允许调整未打包的 Windows 安装测试脚本。
+
+本地可用 `node --test tests/desktop-ci.test.mjs` 测试触发条件、排队切换和附件校验，无需连接 GitHub。

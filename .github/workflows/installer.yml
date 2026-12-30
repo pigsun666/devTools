@@ -1,0 +1,147 @@
+name: Build desktop installer
+
+on:
+  # Dispatch the native build separately so queue cancellation cannot fail the release.
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Commit requested by Desktop installers
+        type: string
+        required: true
+      sign:
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+      arch:
+        type: string
+        required: true
+      sign:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.os || 'macos-15' }}
+    steps:
+      - name: Verify the requested revision
+        if: inputs.expected_sha
+        run: test "$GITHUB_SHA" = "$EXPECTED_SHA"
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - if: inputs.sign && runner.os == 'macOS'
+        name: Import macOS release signing certificate
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          test -n "$CERTIFICATE"
+          KEYCHAIN="$RUNNER_TEMP/devtools-signing.keychain-db"
+          P12="$RUNNER_TEMP/devtools-signing.p12"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          printf '%s' "$CERTIFICATE" | base64 -D > "$P12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$P12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          rm -f "$P12"
+      - if: inputs.sign && runner.os == 'Windows'
+        name: Stage Windows release signing certificate
+        shell: pwsh
+        env:
+          CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+        run: |
+          if (-not $env:CERTIFICATE) { throw 'Missing signing certificate' }
+          $path = Join-Path $env:RUNNER_TEMP 'devtools-signing.pfx'
+          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:CERTIFICATE))
+          "WINDOWS_CERTIFICATE_FILE=$path" >> $env:GITHUB_ENV
+      - if: runner.os == 'Linux'
+        name: Install NSIS
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nsis
+      - if: runner.os == 'Linux'
+        name: Build Windows x64 installer
+        run: npm run make:win
+      - if: runner.os != 'Linux'
+        run: npm run make -- --arch=${{ inputs.arch || 'arm64' }}
+        env:
+          DEVTOOLS_SIGN_RELEASE: ${{ inputs.sign && '1' || '0' }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ inputs.sign && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
+          APPLE_ID: ${{ inputs.sign && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ inputs.sign && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ inputs.sign && secrets.APPLE_TEAM_ID || '' }}
+      - if: inputs.os == 'macos-15-intel' && inputs.arch == 'arm64'
+        name: Package an Intel launcher for the same ARM64 application code
+        run: node_modules/.bin/electron-forge package --arch=x64
+      - if: runner.os == 'macOS'
+        name: Verify the Mac disk image, version and binary architecture
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Mac installer check failed at line $LINENO"' ERR
+          dmg="$(find out/make -name '*.dmg' -print -quit)"
+          hdiutil verify "$dmg"
+          mkdir -p "$RUNNER_TEMP/devtools-dmg"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$RUNNER_TEMP/devtools-dmg"
+          trap 'hdiutil detach "$RUNNER_TEMP/devtools-dmg"' EXIT
+          ditto "$RUNNER_TEMP/devtools-dmg/DevTools Workbench.app" "$RUNNER_TEMP/DevTools Workbench.app"
+          bundle="$RUNNER_TEMP/DevTools Workbench.app"
+          exe="$bundle/Contents/MacOS/DevTools Workbench"
+          version=$(node -p "require('./package.json').version")
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Contents/Info.plist")" = "$version"
+          if [[ "${{ inputs.arch || 'arm64' }}" == arm64 ]]; then
+            codesign --verify --deep --strict "$bundle"
+            for binary in "$exe" "$bundle/Contents/Frameworks/Electron Framework.framework/Electron Framework" "$bundle"/Contents/Frameworks/*Helper*.app/Contents/MacOS/*; do
+              lipo "$binary" -verify_arch arm64
+            done
+          else
+            lipo "$exe" -verify_arch x86_64
+          fi
+      - if: runner.os == 'macOS'
+        name: Smoke test the installed application code
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Mac desktop test failed at line $LINENO"' ERR
+          bundle="$RUNNER_TEMP/DevTools Workbench.app"
+          if [[ "${{ inputs.arch || 'arm64' }}" == arm64 && "$(uname -m)" == x86_64 ]]; then
+            # The CPU-specific Electron shell differs. Test the exact same app.asar
+            # with a packaged Intel launcher, including its application identity.
+            host="$PWD/out/DevTools Workbench-darwin-x64/DevTools Workbench.app"
+            cmp "$bundle/Contents/Resources/app.asar" "$host/Contents/Resources/app.asar"
+            bundle="$host"
+            echo 'arm64 built on x86_64' > out/make/ARM64-CROSS-BUILD.txt
+          fi
+          DEVTOOLS_APP_EXECUTABLE="$bundle/Contents/MacOS/DevTools Workbench" node scripts/desktop-smoke.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          name: devtools-${{ inputs.os || 'macos-15' }}-${{ inputs.arch || 'arm64' }}
+          path: |
+            out/make/**/*.dmg
+            out/make/**/*Setup*.exe
+            out/make/ARM64-CROSS-BUILD.txt
+          if-no-files-found: error

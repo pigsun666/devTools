@@ -28,6 +28,8 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - run: npm run check
+      - run: node --test tests/desktop-ci.test.mjs
+      - run: npm run build
       - run: docker compose -f compose.test.yml up -d --wait
       - run: npm test
         env:
@@ -35,142 +37,117 @@ jobs:
       - if: always()
         run: docker compose -f compose.test.yml down -v
 
-  desktop:
+  prepare:
     if: >-
-      !(github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      contains(github.event.head_commit.message, '[reuse-installers]'))
-    strategy:
-      fail-fast: false
-      # Start the scarce Apple Silicon runner first. Limit competing macOS
-      # requests while Windows is being built on Linux.
-      max-parallel: 2
-      matrix:
-        include:
-          - os: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[cross-arm64]') && 'macos-15-intel' || 'macos-15' }}
-            arch: arm64
-          # Unsigned packages use the same cross-platform NSIS script as local builds.
-          - os: ${{ inputs.sign && 'windows-2022' || 'ubuntu-latest' }}
-            arch: x64
-          - os: macos-15-intel
-            arch: x64
-    runs-on: ${{ matrix.os }}
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref_type == 'tag' ||
+      contains(github.event.head_commit.message, '[retry-release]') ||
+      contains(github.event.head_commit.message, '[reuse-installers]')))
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      cross: ${{ steps.plan.outputs.cross }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        run: node scripts/ci/plan.mjs
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    uses: ./.github/workflows/installer.yml
+    with:
+      os: ${{ inputs.sign && 'windows-2022' || 'ubuntu-latest' }}
+      arch: x64
+      sign: ${{ inputs.sign || false }}
+    secrets: inherit
+
+  intel:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    uses: ./.github/workflows/installer.yml
+    with:
+      os: macos-15-intel
+      arch: x64
+      sign: ${{ inputs.sign || false }}
+    secrets: inherit
+
+  arm64:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true' && needs.prepare.outputs.cross != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
+      checks: read
+    outputs:
+      mode: ${{ steps.native.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          architecture: ${{ matrix.os == 'macos-15-intel' && 'x64' || matrix.arch }}
-          cache: npm
-      - run: npm ci
-      - run: npm run check
-      - run: npm test
-      - if: inputs.sign && runner.os == 'macOS'
-        name: Import macOS release signing certificate
-        shell: bash
+      - name: Wait for native ARM64 allocation and validation
+        id: native
         env:
-          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
-          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          test -n "$CERTIFICATE"
-          KEYCHAIN="$RUNNER_TEMP/devtools-signing.keychain-db"
-          P12="$RUNNER_TEMP/devtools-signing.p12"
-          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
-          printf '%s' "$CERTIFICATE" | base64 -D > "$P12"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$P12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN"
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          rm -f "$P12"
-      - if: inputs.sign && runner.os == 'Windows'
-        name: Stage Windows release signing certificate
-        shell: pwsh
+          GH_TOKEN: ${{ github.token }}
+          SIGN: ${{ inputs.sign || false }}
+          ARM64_QUEUE_SECONDS: ${{ vars.ARM64_QUEUE_SECONDS || '180' }}
+        run: node scripts/ci/arm64.mjs
+      - name: Stop unfinished native work if the controller is interrupted
+        if: (cancelled() || failure()) && steps.native.outputs.run_id
         env:
-          CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          GH_TOKEN: ${{ github.token }}
+          CHILD: ${{ steps.native.outputs.run_id }}
         run: |
-          if (-not $env:CERTIFICATE) { throw 'Missing signing certificate' }
-          $path = Join-Path $env:RUNNER_TEMP 'devtools-signing.pfx'
-          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:CERTIFICATE))
-          "WINDOWS_CERTIFICATE_FILE=$path" >> $env:GITHUB_ENV
-      - if: runner.os == 'Linux'
-        name: Install NSIS
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends nsis
-      - if: runner.os == 'Linux'
-        name: Build Windows x64 installer
-        run: npm run make:win
-      - if: runner.os != 'Linux'
-        run: npm run make -- --arch=${{ matrix.arch }}
-        env:
-          DEVTOOLS_SIGN_RELEASE: ${{ inputs.sign && '1' || '0' }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ inputs.sign && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
-          APPLE_ID: ${{ inputs.sign && secrets.APPLE_ID || '' }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ inputs.sign && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ inputs.sign && secrets.APPLE_TEAM_ID || '' }}
-      - if: matrix.os == 'macos-15-intel' && matrix.arch == 'arm64'
-        name: Package an Intel launcher for the same ARM64 application code
-        run: node_modules/.bin/electron-forge package --arch=x64
-      - if: runner.os == 'macOS'
-        name: Verify the Mac disk image, version and binary architecture
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set -euo pipefail
-          trap 'echo "::error::Mac installer check failed at line $LINENO"' ERR
-          dmg="$(find out/make -name '*.dmg' -print -quit)"
-          hdiutil verify "$dmg"
-          mkdir -p "$RUNNER_TEMP/devtools-dmg"
-          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$RUNNER_TEMP/devtools-dmg"
-          trap 'hdiutil detach "$RUNNER_TEMP/devtools-dmg"' EXIT
-          ditto "$RUNNER_TEMP/devtools-dmg/DevTools Workbench.app" "$RUNNER_TEMP/DevTools Workbench.app"
-          bundle="$RUNNER_TEMP/DevTools Workbench.app"
-          exe="$bundle/Contents/MacOS/DevTools Workbench"
-          version=$(node -p "require('./package.json').version")
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Contents/Info.plist")" = "$version"
-          if [[ "${{ matrix.arch }}" == arm64 ]]; then
-            codesign --verify --deep --strict "$bundle"
-            for binary in "$exe" "$bundle/Contents/Frameworks/Electron Framework.framework/Electron Framework" "$bundle"/Contents/Frameworks/*Helper*.app/Contents/MacOS/*; do
-              lipo "$binary" -verify_arch arm64
-            done
-          else
-            lipo "$exe" -verify_arch x86_64
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$CHILD"
+          if gh api "$run" | jq -e '.run_attempt == 1 and .status != "completed"' >/dev/null; then
+            gh api --method POST "$run/cancel"
           fi
-      - if: runner.os == 'macOS'
-        name: Smoke test the installed application code
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set -euo pipefail
-          trap 'echo "::error::Mac desktop test failed at line $LINENO"' ERR
-          bundle="$RUNNER_TEMP/DevTools Workbench.app"
-          if [[ "${{ matrix.arch }}" == arm64 && "$(uname -m)" == x86_64 ]]; then
-            # The CPU-specific Electron shell differs. Test the exact same app.asar
-            # with a packaged Intel launcher, including its application identity.
-            host="$PWD/out/DevTools Workbench-darwin-x64/DevTools Workbench.app"
-            cmp "$bundle/Contents/Resources/app.asar" "$host/Contents/Resources/app.asar"
-            bundle="$host"
-            echo 'arm64 built on x86_64' > out/make/ARM64-CROSS-BUILD.txt
-          fi
-          DEVTOOLS_APP_EXECUTABLE="$bundle/Contents/MacOS/DevTools Workbench" node scripts/desktop-smoke.mjs
-      - uses: actions/upload-artifact@v4
+      - if: steps.native.outputs.mode == 'native'
+        uses: actions/download-artifact@v4
         with:
-          name: devtools-${{ matrix.os }}-${{ matrix.arch }}
-          path: |
-            out/make/**/*.dmg
-            out/make/**/*Setup*.exe
-            out/make/ARM64-CROSS-BUILD.txt
+          name: devtools-macos-15-arm64
+          run-id: ${{ steps.native.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: native
+      - if: steps.native.outputs.mode == 'native'
+        uses: actions/upload-artifact@v4
+        with:
+          name: devtools-macos-15-arm64
+          path: native/
+          overwrite: true
           if-no-files-found: error
 
-  reuse:
+  cross-arm64:
+    needs: [prepare, arm64]
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      contains(github.event.head_commit.message, '[reuse-installers]')
+      !cancelled() && needs.prepare.outputs.build == 'true' &&
+      (needs.prepare.outputs.cross == 'true' ||
+      (needs.arm64.result == 'success' && needs.arm64.outputs.mode == 'cross'))
+    uses: ./.github/workflows/installer.yml
+    with:
+      os: macos-15-intel
+      arch: arm64
+      sign: ${{ inputs.sign || false }}
+    secrets: inherit
+
+  reuse:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'false'
     runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
+    outputs:
+      arm64: ${{ steps.recover.outputs.arm64 }}
     strategy:
       matrix:
         artifact:
@@ -182,7 +159,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Recover an installer built from the same sources by this repository
+      - id: recover
+        name: Recover an installer built from the same sources by this repository
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -191,7 +169,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="v$(node -p "require('./package.json').version")"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           sources=(. ':(exclude).github/workflows/**' ':(exclude)README.md')
           if [[ "$RETRY_RELEASE" == true ]]; then
             git diff --quiet "refs/tags/$tag" HEAD -- "${sources[@]}"
@@ -199,33 +177,43 @@ jobs:
             # Preflight only. The Windows test harness is never packaged.
             sources+=(':(exclude)scripts/windows-directory-smoke.ps1')
           fi
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$ARTIFACT&per_page=50" \
-            --jq '.artifacts[] | select(.expired == false) | .workflow_run.id' > candidates
-          while read -r run; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > source.json
-            jq -e --arg repo "$GITHUB_REPOSITORY" --arg tag "$tag" '
-              .event == "push" and .head_repository.full_name == $repo and
-              .path == ".github/workflows/desktop.yml" and
-              (.head_branch == "main" or .head_branch == $tag)' source.json >/dev/null || continue
-            sha=$(jq -r .head_sha source.json)
-            git merge-base --is-ancestor "$sha" HEAD || continue
-            git diff --quiet "$sha" HEAD -- "${sources[@]}" || continue
-            echo "Using $ARTIFACT from run $run at $sha"
-            gh run download "$run" --name "$ARTIFACT" --dir recovered
-            exit 0
-          done < candidates
+          # A previous automatic fallback may only have produced a cross-built DMG.
+          candidates=("$ARTIFACT")
+          if [[ "$ARTIFACT" == devtools-macos-15-arm64 ]]; then
+            candidates+=(devtools-macos-15-intel-arm64)
+          fi
+          for artifact in "${candidates[@]}"; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=50" \
+              --jq '.artifacts[] | select(.expired == false) | .workflow_run.id' > runs.txt
+            while read -r run; do
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > source.json
+              jq -e --arg repo "$GITHUB_REPOSITORY" --arg tag "$tag" '
+                .event == "push" and .head_repository.full_name == $repo and
+                .path == ".github/workflows/desktop.yml" and
+                (.head_branch == "main" or .head_branch == $tag)' source.json >/dev/null || continue
+              sha=$(jq -r .head_sha source.json)
+              git merge-base --is-ancestor "$sha" HEAD || continue
+              git diff --quiet "$sha" HEAD -- "${sources[@]}" || continue
+              echo "Using $artifact from run $run at $sha"
+              gh run download "$run" --name "$artifact" --dir recovered
+              echo "name=$artifact" >> "$GITHUB_OUTPUT"
+              if [[ "$artifact" == *-arm64 ]]; then echo "arm64=$artifact" >> "$GITHUB_OUTPUT"; fi
+              exit 0
+            done < runs.txt
+          done
           echo "::error::No matching installer for $tag. Retry with a fresh build."
           exit 1
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: ${{ steps.recover.outputs.name }}
+          overwrite: true
           path: recovered/
           if-no-files-found: error
 
   windows-smoke:
-    needs: [desktop, reuse]
+    needs: [windows, reuse]
     if: >-
-      !cancelled() && (needs.desktop.result == 'success' || needs.reuse.result == 'success')
+      !cancelled() && (needs.windows.result == 'success' || needs.reuse.result == 'success')
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -272,12 +260,13 @@ jobs:
           ./scripts/windows-directory-smoke.ps1 -SetupPath $setup.FullName
 
   release:
+    needs: [prepare, integration, windows-smoke, intel, arm64, cross-arm64, reuse]
     if: >-
-      !cancelled() && needs.integration.result == 'success' && needs.windows-smoke.result == 'success' &&
-      github.event_name == 'push' &&
-      (startsWith(github.ref, 'refs/tags/v') ||
-      (github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[retry-release]')))
-    needs: [integration, windows-smoke]
+      !cancelled() && github.event_name == 'push' && needs.prepare.outputs.publish == 'true' &&
+      needs.integration.result == 'success' && needs.windows-smoke.result == 'success' &&
+      (needs.reuse.result == 'success' ||
+      (needs.intel.result == 'success' && (needs.cross-arm64.result == 'success' ||
+      (needs.arm64.result == 'success' && needs.arm64.outputs.mode == 'native'))))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -290,31 +279,37 @@ jobs:
         with:
           pattern: devtools-*
           path: installers
-          merge-multiple: true
       - name: Check release contents and publish the tagged version
         env:
           GH_TOKEN: ${{ github.token }}
+          ARM64_ARTIFACT: ${{ needs.reuse.outputs.arm64 || (needs.cross-arm64.result == 'success' && 'devtools-macos-15-intel-arm64' || 'devtools-macos-15-arm64') }}
         shell: bash
         run: |
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           TAG="v$version"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            [[ "$GITHUB_REF_NAME" == "$TAG" ]]
+            test "$GITHUB_REF_NAME" = "$TAG"
           else
             # Retry a failed release without moving the tag or changing application sources.
             git diff --exit-code "refs/tags/$TAG" HEAD -- . ':(exclude).github/workflows/**' ':(exclude)README.md'
           fi
           notes="releases/$TAG.md"
           test -s "$notes"
-          if [[ -f "installers/ARM64-CROSS-BUILD.txt" ]]; then
-            printf '\n\n**Apple 芯片版验证范围**　此 DMG 在 Intel Mac 上交叉构建，已校验 ARM64 架构、应用签名完整性及安装包中的程序逻辑。因 GitHub ARM64 构建机无可用容量，本次未在 Apple 芯片设备上原生启动。\n' >> "$notes"
+          # Re-runs can leave both architectures' build variants in the artifact list.
+          arm="installers/$ARM64_ARTIFACT"
+          if [[ "$ARM64_ARTIFACT" == devtools-macos-15-intel-arm64 ]]; then
+            test -s "$arm/ARM64-CROSS-BUILD.txt"
+            printf '\n\n**Apple 芯片版验证范围**　此 DMG 在 Intel Mac 上交叉构建，已校验 ARM64 架构、应用签名完整性及安装包中的程序逻辑。本次未在 Apple 芯片设备上原生启动。\n' >> "$notes"
+          else
+            test "$ARM64_ARTIFACT" = devtools-macos-15-arm64
+            test ! -e "$arm/ARM64-CROSS-BUILD.txt"
           fi
           mkdir publish
-          for arch in x64 arm64; do
-            cp "installers/DevTools Workbench-$version-$arch.dmg" "publish/DevTools-Workbench-$version-macOS-$arch.dmg"
-          done
-          cp "installers/DevTools-Workbench-$version-Setup-x64.exe" publish/
+          cp "installers/devtools-macos-15-intel-x64/DevTools Workbench-$version-x64.dmg" "publish/DevTools-Workbench-$version-macOS-x64.dmg"
+          cp "$arm/DevTools Workbench-$version-arm64.dmg" "publish/DevTools-Workbench-$version-macOS-arm64.dmg"
+          cp "installers/devtools-ubuntu-latest-x64/DevTools-Workbench-$version-Setup-x64.exe" publish/
           (cd publish && sha256sum *.exe *.dmg > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
           gh release create "$TAG" publish/* --verify-tag --title "DevTools Workbench $TAG" --notes-file "$notes"
+          node scripts/ci/check-release.mjs "$TAG"
