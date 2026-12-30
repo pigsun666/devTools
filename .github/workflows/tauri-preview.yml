@@ -1,0 +1,76 @@
+name: Tauri test installers
+
+# Push a commit with [tauri-preview] on the prototype branch to request test builds.
+on:
+  push:
+    branches: [prototype/tauri-postgres]
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: contains(github.event.head_commit.message, '[tauri-preview]')
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows-x64
+            os: windows-2022
+            bundle: nsis
+          - platform: macOS-x64
+            os: macos-15-intel
+            bundle: app
+          - platform: macOS-arm64
+            os: macos-15
+            bundle: app
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      CARGO_NET_RETRY: '5'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Prepare stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -vV
+      - name: Select native Perl for OpenSSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $perl = 'C:\Strawberry\perl\bin\perl.exe'
+          if (Test-Path $perl) { "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run check
+      - name: Build Tauri release binary and bundle
+        run: npm run make:pg -- --ci --bundles ${{ matrix.bundle }} -- --locked
+      - name: Verify target and prepare test installer
+        id: package
+        run: node scripts/ci/tauri-preview.mjs ${{ matrix.platform }}
+      - name: Upload installer to this run only
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Check uploaded SHA-256
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.package.outputs.sha256 }}
+          UPLOADED: ${{ steps.upload.outputs.artifact-digest }}
+          LINK: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          test "$EXPECTED" = "$UPLOADED"
+          echo "[Download ${{ matrix.platform }}]($LINK) · SHA-256 \`$EXPECTED\`" >> "$GITHUB_STEP_SUMMARY"
