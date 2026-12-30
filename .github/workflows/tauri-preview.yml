@@ -19,13 +19,13 @@ jobs:
       matrix:
         include:
           - platform: Windows-x64
-            os: windows-2022
+            os: windows-2025
             bundle: nsis
           - platform: macOS-x64
-            os: macos-15-intel
+            os: macos-26-intel
             bundle: app
           - platform: macOS-arm64
-            os: macos-15
+            os: macos-26
             bundle: app
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
