@@ -1,0 +1,17 @@
+.redis-tabs { flex-wrap: wrap; align-items: center; }
+.redis-db-label { margin-inline-start: auto; padding-inline: 8px; color: var(--fg-3); font: 12px var(--mono); }
+.redis-db .input { width: 94px; font-family: var(--mono); }
+.redis-check { display: flex; align-items: baseline; gap: 7px; padding: 5px 10px; overflow-wrap: anywhere; font: 12px/1.5 var(--mono); cursor: pointer; }
+.redis-check:hover { background: var(--bg-hover); }
+.redis-check input { flex-shrink: 0; accent-color: var(--accent); }
+.redis-members { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.redis-edit { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); background: var(--bg-1); border-radius: 5px; }
+.redis-edit .input { font-family: var(--mono); }
+.redis-edit textarea.input { min-height: 56px; resize: vertical; }
+.redis-grid.scroll { flex: auto; max-height: 50vh; border: 1px solid var(--line); border-radius: 4px; }
+.redis-grid td { max-width: 360px; cursor: pointer; }
+.redis-grid td button { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 100%; }
+.redis-diagnostics .data-table td:first-child { min-width: 136px; max-width: 45vw; }
+.redis-diagnostics .data-table th:first-child { width: 35%; }
+.redis-diagnostics .data-table td button { color: var(--accent-text); }
+.redis-diagnostics .data-table td { white-space: pre-wrap; overflow-wrap: anywhere; }

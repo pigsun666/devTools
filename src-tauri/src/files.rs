@@ -110,6 +110,13 @@ fn save_dialog() -> AsyncFileDialog {
 }
 
 async fn csv_dialog(name: &str) -> Result<Option<PathBuf>> {
+    #[cfg(feature = "bench-hooks")]
+    if name == "results"
+        && std::env::var("DEVTOOLS_BENCH_SCENARIO").as_deref() == Ok("services-smoke")
+    {
+        let dir = std::env::var_os("DEVTOOLS_BENCH_DIR").ok_or("Missing smoke folder")?;
+        return Ok(Some(PathBuf::from(dir).join("messages.csv")));
+    }
     Ok(save_dialog()
         .set_title("选择 CSV 保存位置")
         .set_file_name(csv_name(name)?)

@@ -3,7 +3,7 @@ mod catalog;
 pub mod export;
 mod query;
 mod rows;
-mod transport;
+pub(crate) mod transport;
 mod write;
 
 use crate::files::Csv;

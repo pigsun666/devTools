@@ -1,0 +1,30 @@
+.kafka-native .section-tabs { overflow-x: auto; flex-shrink: 0; }
+.kafka-native .section-tabs button svg { vertical-align: -2px; }
+.kafka-native .section-tabs .kafka-cancel { margin-left: auto; color: var(--danger); }
+.kafka-native .toolbar, .kafka-native .kafka-partition-meta { flex-shrink: 0; }
+.kafka-native .toolbar select { max-width: min(320px, 36vw); }
+.kafka-native .kafka-partition-meta, .kafka-native h2 { overflow-wrap: anywhere; }
+.kafka-native .kafka-partition-meta { font-size: var(--fs-xs); line-height: 1.55; }
+.kafka-native .kafka-message-form { flex-shrink: 0; }
+.kafka-native .kafka-search { border-top: 0; padding-top: 0; min-height: 34px; }
+.kafka-native .kafka-message-form > .toolbar:first-child { border-bottom: 0; }
+.kafka-native .kafka-search .button[aria-pressed="true"] {
+  background: var(--accent-wash);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+.kafka-native .kafka-dates { flex: 1 0 100%; }
+.kafka-native .kafka-dates input { max-width: 100%; }
+.kafka-native .kafka-fields, .kafka-native .kafka-config-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.kafka-native .kafka-create { width: min(100%, 640px); }
+.kafka-native .kafka-config-pair { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
+.kafka-native .kafka-config-edit, .kafka-native .kafka-reset { border-top: 1px solid var(--line); }
+.kafka-native .kafka-config-edit { gap: 8px; padding: 12px; background: var(--bg-1); }
+.kafka-native .kafka-members { overflow: auto; max-height: min(33vh, 400px); }
+.kafka-native .kafka-members td:last-child { min-width: 180px; white-space: normal; overflow-wrap: anywhere; }
+.kafka-native .kafka-group .kafka-reset { overflow-x: auto; }
+.kafka-native .dialog p { overflow-wrap: anywhere; }

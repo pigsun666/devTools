@@ -3,7 +3,10 @@
 #[cfg(feature = "bench-hooks")]
 mod bench;
 mod files;
+mod kafka;
 mod pg;
+mod redis;
+mod service;
 mod vault;
 mod workspace;
 
@@ -40,5 +43,5 @@ fn main() {
         }
         context
     };
-    app.run(context).expect("无法启动 PostgreSQL 原型");
+    app.run(context).expect("无法启动 DevTools Workbench");
 }

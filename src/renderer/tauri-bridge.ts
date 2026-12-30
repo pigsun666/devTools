@@ -16,7 +16,7 @@ declare global {
 
 // Electron supplies its own bridge through the preload script. Never replace it.
 const tauri = typeof window !== 'undefined' && !window.desktop ? window.__TAURI__ : undefined;
-export const isPgPrototype = !!tauri;
+export const isTauriWorkbench = !!tauri;
 
 function createBridge(api: Tauri): DesktopBridge {
   async function call<T>(method: keyof DesktopBridge, ...args: unknown[]): Promise<T> {

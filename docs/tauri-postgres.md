@@ -1,4 +1,6 @@
-# DevTools PostgreSQL 原型
+# DevTools PostgreSQL 原型（历史版本 d000aa2）
+
+> 本文记录 PostgreSQL 迁移阶段。当前分支的构建、测试和 Redis、Kafka 功能见[三工具工作台](tauri-workbench.md)。
 
 独立分支 `prototype/tauri-postgres` 基于 `46374ab`。Mac 应用名为 **DevTools PG Prototype**，标识符为 `dev.devtools.workbench.pgprototype`。在「应用程序」里可以和 DevTools Workbench 并存。无需卸载正式版。原型没有自动更新、发布流程或正式签名。
 
@@ -6,7 +8,7 @@
 
 ## 本次迁移
 
-复用 v0.2.16 的 PostgreSQL 表单、对象树、表设计器、表格、SQL 编辑器、导入导出向导和快捷键。Rust 通过 Tauri 适配原有 `DesktopBridge`。Redis 与 Kafka 仍只在 Electron 正式版中可用。
+复用 v0.2.16 的 PostgreSQL 表单、对象树、表设计器、表格、SQL 编辑器、导入导出向导和快捷键。Rust 通过 Tauri 适配原有 `DesktopBridge`。该阶段仅开放 PostgreSQL。
 
 | 操作 | 原型行为 |
 | --- | --- |
@@ -62,7 +64,7 @@ CI=true npm run make:pg -- --ci
 # 使用 Postgres.app 时将命令行工具加入当前终端的 PATH
 export PATH="/Applications/Postgres.app/Contents/Versions/latest/bin:$PATH"
 bash scripts/pg-fixture.sh
-PG_TEST_PORT=56413 npm run test:pg -- -- --include-ignored
+PG_TEST_PORT=56413 npm run test:pg -- pg:: --include-ignored
 # 如需额外验证系统凭据读写，下面的用例会创建并删除一个随机命名的测试条目
 cargo test --locked --release --manifest-path src-tauri/Cargo.toml --features bench-hooks temporary_system_credential -- --ignored
 # 真实窗口测试使用临时配置和隐私窗口，只访问样例库

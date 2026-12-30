@@ -1,6 +1,7 @@
 use crate::{
     files::{self, Files},
     pg::{self, Result},
+    service::{self, Service},
     vault::{Store, Vault},
 };
 use serde_json::{json, Value};
@@ -28,9 +29,28 @@ struct Registry {
 struct Session {
     connection: String,
     database: String,
-    client: Client,
-    serial: AsyncMutex<pg::Scope>,
+    backend: Backend,
     tree: bool,
+}
+
+enum Backend {
+    Postgres {
+        client: Client,
+        serial: Box<AsyncMutex<pg::Scope>>,
+    },
+    Other(Box<Service>),
+}
+impl Session {
+    fn pg_live(&self) -> bool {
+        matches!(&self.backend, Backend::Postgres{client,..} if !client.is_closed())
+    }
+    fn ensure_pg(&self) -> Result<()> {
+        if self.pg_live() {
+            Ok(())
+        } else {
+            Err("请选择有效的 PostgreSQL 会话。".into())
+        }
+    }
 }
 struct Pending {
     connection: String,
@@ -80,7 +100,7 @@ impl Registry {
         let items: Vec<_> = self
             .sessions
             .values()
-            .filter(|s| !s.client.is_closed())
+            .filter(|s| s.pg_live())
             .map(|s| json!({"connectionId":s.connection,"database":s.database}))
             .collect();
         let _ = window.emit("postgresSessionsChanged", items);
@@ -138,7 +158,8 @@ impl Store {
             .ok_or_else(|| "原型连接已失效，请重新创建。".into())
     }
     fn save(&mut self, mut cfg: Value) -> Result<Value> {
-        pg::validate_profile(&cfg)?;
+        service::normalize(&mut cfg);
+        service::validate(&cfg)?;
         for field in ["host", "name", "group", "sshHost", "servername"] {
             if let Some(value) = cfg[field].as_str() {
                 cfg[field] = json!(value.trim());
@@ -325,8 +346,11 @@ impl Workspace {
             }
             "setWritable" => {
                 let session = self.registry().session(string(0)?)?;
-                session.serial.lock().await.read_only =
-                    !arg(1).as_bool().ok_or("无效的写入模式。")?;
+                let read_only = !arg(1).as_bool().ok_or("无效的写入模式。")?;
+                match &session.backend {
+                    Backend::Postgres { serial, .. } => serial.lock().await.read_only = read_only,
+                    Backend::Other(s) => s.set_read_only(read_only).await,
+                }
                 return Ok(Value::Null);
             }
             "run" => {
@@ -340,7 +364,7 @@ impl Workspace {
                 let key = string(0)?;
                 let files = {
                     let reg = self.registry();
-                    reg.session(key)?;
+                    reg.session(key)?.ensure_pg()?;
                     reg.files.clone()
                 };
                 let choice = files.choose(key, string(1)?).await?;
@@ -356,6 +380,7 @@ impl Workspace {
                 let (session, cfg, csv, cancelled) = {
                     let mut reg = self.registry();
                     let s = reg.session(key)?;
+                    s.ensure_pg()?;
                     let cfg = reg.data.config(&s.connection)?.clone();
                     let csv = reg.files.take(key, string(1)?)?;
                     let rx = reg.track(request, &s.connection, Some(&s.database), Some(key))?;
@@ -392,10 +417,7 @@ impl Workspace {
                 .sessions
                 .iter()
                 .find(|(_, s)| {
-                    s.tree
-                        && s.connection == key
-                        && Some(s.database.as_str()) == db
-                        && !s.client.is_closed()
+                    s.tree && s.connection == key && Some(s.database.as_str()) == db && s.pg_live()
                 })
                 .map(|(id, _)| id.clone());
             if let Some(tree) = tree {
@@ -421,7 +443,22 @@ impl Workspace {
         };
         let read_only = cfg["environment"] == "production";
         let operation = async {
+            if cfg["tool"] != "postgres" {
+                if !matches!(method, "test" | "open") || db.is_some() || schema.is_some() {
+                    return Err("该操作仅支持 PostgreSQL。".into());
+                }
+                let service = Service::connect(&cfg).await?;
+                return if method == "test" {
+                    Ok((json!({"connected":true}), None))
+                } else {
+                    Ok((Value::Null, Some(Backend::Other(Box::new(service)))))
+                };
+            }
             let client = pg::connect(&cfg, db).await?;
+            let backend = |client| Backend::Postgres {
+                client,
+                serial: Box::new(AsyncMutex::new(pg::Scope::new(read_only, schema))),
+            };
             match method {
                 "test" => {
                     client
@@ -441,28 +478,29 @@ impl Workspace {
                     }
                     Ok((pg::run(&client, action, arg(3)).await?, None))
                 }
-                "connectPostgresDatabase" => {
-                    Ok((pg::run(&client, "schemas", &json!({})).await?, Some(client)))
-                }
+                "connectPostgresDatabase" => Ok((
+                    pg::run(&client, "schemas", &json!({})).await?,
+                    Some(backend(client)),
+                )),
                 _ => {
                     if let Some(schema) = schema {
                         pg::set_schema(&client, schema).await?;
                     }
-                    Ok((Value::Null, Some(client)))
+                    Ok((Value::Null, Some(backend(client))))
                 }
             }
         };
         let result: Result<_> = tokio::select! {
             biased;
             _=cancelled=>return Err("操作已取消。".into()),
-            res=tokio::time::timeout(Duration::from_secs(30),operation)=>res.unwrap_or_else(|_|Err("连接或读取目录超时。".into())),
+            res=tokio::time::timeout(service::budget(&cfg,if cfg["tool"]=="postgres"{30}else if method=="test"{16}else{20}),operation)=>res.unwrap_or_else(|_|Err("连接或读取目录超时。".into())),
         };
         let mut reg = self.registry();
         if reg.pending.remove(request).is_none() {
             return Err("连接已关闭。".into());
         }
-        let (value, client) = result.map_err(|e| pg::public_error(&cfg, e))?;
-        if client.is_some() || method == "listPostgresDatabases" {
+        let (value, backend) = result.map_err(|e| pg::public_error(&cfg, e))?;
+        if backend.is_some() || method == "listPostgresDatabases" {
             reg.edit(|s| {
                 if let Some(profile) = s.profiles.get_mut(key) {
                     profile["lastUsed"] = json!(millis());
@@ -470,7 +508,7 @@ impl Workspace {
                 Ok(())
             })?;
         }
-        if let Some(client) = client {
+        if let Some(backend) = backend {
             let database = db
                 .or_else(|| cfg["database"].as_str())
                 .filter(|s| !s.is_empty())
@@ -481,7 +519,7 @@ impl Workspace {
                 && reg
                     .sessions
                     .values()
-                    .any(|s| s.connection == key && s.database == database && !s.client.is_closed())
+                    .any(|s| s.connection == key && s.database == database && s.pg_live())
             {
                 return Ok(value);
             }
@@ -492,16 +530,17 @@ impl Workspace {
                     connection: key.to_owned(),
                     database,
                     tree,
-                    client,
-                    serial: AsyncMutex::new(pg::Scope::new(read_only, schema)),
+                    backend,
                 }),
             );
-            self.watch(
-                window.clone(),
-                session_id.clone(),
-                &reg.sessions[&session_id],
-            );
-            reg.notify(window);
+            if cfg["tool"] == "postgres" {
+                self.watch(
+                    window.clone(),
+                    session_id.clone(),
+                    &reg.sessions[&session_id],
+                );
+                reg.notify(window);
+            }
             if !tree {
                 return Ok(json!({"id":session_id,"readOnly":read_only}));
             }
@@ -518,7 +557,7 @@ impl Workspace {
                 let Some(session) = weak.upgrade() else {
                     return;
                 };
-                if session.client.is_closed() {
+                if !session.pg_live() {
                     if let Some(registry) = registry.upgrade() {
                         registry.lock().unwrap().lost(&window, &key);
                     }
@@ -548,13 +587,25 @@ impl Workspace {
             let rx = reg.track(request, &s.connection, Some(&s.database), Some(key))?;
             (s, cfg, output, rx)
         };
+        let (client, serial) = match &session.backend {
+            Backend::Postgres { client, serial } => (client, serial),
+            Backend::Other(service) => {
+                let task = service.run(action, input);
+                let result = tokio::select! {
+                    biased;
+                    _=cancelled=>return Err("操作已取消。".into()),
+                    result=tokio::time::timeout(service::budget(&cfg,120),task)=>result.unwrap_or_else(|_|Err("操作已超时，请检查连接。".into())),
+                };
+                self.registry().pending.remove(request);
+                return result.map_err(|e| pg::public_error(&cfg, e));
+            }
+        };
         let mut scope = tokio::select! {
             biased;
             _=&mut cancelled=>return Err("操作已取消。".into()),
-            lock=session.serial.lock()=>lock,
+            lock=serial.lock()=>lock,
         };
         let control = pg::Control::default();
-        let client = &session.client;
         let response = {
             let task = scope.run(client, action, input, &control, output);
             tokio::pin!(task);

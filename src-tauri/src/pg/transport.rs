@@ -53,15 +53,25 @@ pub fn validate_profile(value: &Value) -> Result<()> {
     if value["tool"] != "postgres" {
         return Err("请选择 PostgreSQL 连接。".into());
     }
+    if name(value, "username")?.trim().is_empty() {
+        return Err("请填写 PostgreSQL 用户名。".into());
+    }
+    if value["database"].as_str().is_some_and(|s| s.len() > 63) {
+        return Err("无效的数据库名称。".into());
+    }
+    validate_common(value)
+}
+
+pub(crate) fn validate_common(value: &Value) -> Result<()> {
     if !value["tls"].is_boolean() || !value["ssh"].is_boolean() {
         return Err("无效的 TLS 或 SSH 设置。".into());
     }
     hostname(value, "host")?;
     port(value, "port")?;
-    if name(value, "username")?.trim().is_empty() {
-        return Err("请填写 PostgreSQL 用户名。".into());
-    }
     for key in [
+        "username",
+        "registryUsername",
+        "registryPassword",
         "database",
         "password",
         "servername",
@@ -79,7 +89,7 @@ pub fn validate_profile(value: &Value) -> Result<()> {
         let Some(raw) = value.get(key) else { continue };
         let max = match key {
             "ca" | "cert" | "key" | "sshPrivateKey" => 512_000,
-            "database" => 63,
+
             _ => 10_000,
         };
         if !raw
@@ -113,7 +123,7 @@ pub fn validate_profile(value: &Value) -> Result<()> {
 trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
 
-struct Stream {
+pub(crate) struct Stream {
     socket: Box<dyn Socket>,
     wait_for_cancel: bool,
 }
@@ -174,15 +184,48 @@ async fn route(value: &Value) -> Result<Stream> {
             .await
             .map_err(|_| "连接 SSH 超时。")?;
     }
-    let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect((host.to_owned(), port)))
+    let tool = match value["tool"].as_str() {
+        Some("redis") => "Redis",
+        Some("kafka") => "Kafka",
+        _ => "PostgreSQL",
+    };
+    let timeout_secs = if tool == "Kafka" {
+        Duration::from_secs(value["kafkaTimeout"].as_u64().unwrap_or(30).clamp(5, 300))
+    } else {
+        CONNECT_TIMEOUT
+    };
+    let stream = timeout(timeout_secs, TcpStream::connect((host.to_owned(), port)))
         .await
-        .map_err(|_| "连接 PostgreSQL 超时。")?
-        .map_err(|e| format!("无法连接 PostgreSQL：{e}"))?;
+        .map_err(|_| format!("连接 {tool} 超时。"))?
+        .map_err(|e| format!("无法连接 {tool}：{e}"))?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
     socket2::SockRef::from(&stream)
         .set_keepalive(true)
         .map_err(|e| e.to_string())?;
     Ok(Stream::new(stream))
+}
+
+// PostgreSQL upgrades after SSLRequest. Redis and Kafka negotiate TLS immediately.
+pub(crate) async fn secure_stream(cfg: &Value) -> Result<Stream> {
+    let stream = route(cfg).await?;
+    if cfg["tls"] != true {
+        return Ok(stream);
+    }
+    let name = if field(cfg, "servername").is_empty() {
+        hostname(cfg, "host")?
+    } else {
+        hostname(cfg, "servername")?
+    };
+    let ssl = tls::config(cfg)
+        .await?
+        .into_ssl(name)
+        .map_err(|_| "无法配置 TLS 服务器名称。")?;
+    let mut tls = tokio_openssl::SslStream::new(ssl, stream).map_err(|_| "无法初始化 TLS。")?;
+    Pin::new(&mut tls)
+        .connect()
+        .await
+        .map_err(|e| format!("TLS 连接失败，请确认 CA 证书与服务器名称。{e}"))?;
+    Ok(Stream::new(tls))
 }
 
 async fn start<T>(config: &Config, stream: Stream, tls: T) -> std::result::Result<Client, Error>

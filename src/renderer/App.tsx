@@ -1,4 +1,4 @@
-import { isPgPrototype } from './tauri-bridge';
+import { isTauriWorkbench } from './tauri-bridge';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   ArrowUpRight,
@@ -758,7 +758,7 @@ export function App() {
 
   return (
     <div className={`app${isProductionActive ? ' is-production-active' : ''}`}>
-      <header className="titlebar" data-tauri-drag-region={isPgPrototype ? 'deep' : undefined}>
+      <header className="titlebar" data-tauri-drag-region={isTauriWorkbench ? 'deep' : undefined}>
         <div className="titlebar-brand">
           <span className="brand-dot" aria-hidden="true" />
           <span>DevTools</span>
@@ -805,8 +805,7 @@ export function App() {
                 className="rail-item"
                 aria-label={toolLabels[name]}
                 aria-pressed={tool === name}
-                disabled={isPgPrototype && name !== 'postgres'}
-                title={isPgPrototype && name !== 'postgres' ? '此原型仅支持 PostgreSQL' : toolLabels[name]}
+                title={toolLabels[name]}
                 onClick={() => switchTool(name)}
               >
                 <Icon size={17} strokeWidth={1.65} />

@@ -5,12 +5,16 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdtempSync, realpathSync, renameSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-const root = resolve('.cache/bench');
+const services = process.argv.includes('--services');
+const root = resolve(services ? '.cache/bench/services' : '.cache/bench');
 const contents = join(root, 'DevTools Workbench.app', 'Contents');
 const file = join(contents, 'Resources', 'app.asar');
 if (realpathSync(file) !== file) throw new Error('Use an independent .app copy');
 const source = join(root, 'original.asar');
-const script = readFileSync('scripts/bench-renderer.js', 'utf8');
+const base = readFileSync('scripts/bench-renderer.js', 'utf8');
+const script = services
+  ? "(async function(){return (" + base + ")('idle').then(" + readFileSync('scripts/bench-services.js', 'utf8') + ")})"
+  : base;
 const manifest = JSON.parse(asar.extractFile(file, 'package.json'));
 if (manifest.version !== '0.2.16' || manifest.main !== 'dist/desktop/main/index.js') throw new Error('Expected an unmodified v0.2.16 copy');
 const expanded = mkdtempSync(join(root, 'baseline-'));

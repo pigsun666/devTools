@@ -27,12 +27,7 @@ fn trusted_certs(ca: &str) -> Result<Vec<X509>> {
         .ok_or_else(|| "无法读取 TLS CA 证书。".into())
 }
 
-fn build(value: &Value) -> Result<TlsConnector> {
-    let server_name = if field(value, "servername").is_empty() {
-        hostname(value, "host")?
-    } else {
-        hostname(value, "servername")?
-    };
+fn build(value: &Value) -> Result<openssl::ssl::ConnectConfiguration> {
     let mut builder =
         SslConnector::builder(SslMethod::tls_client()).map_err(|_| "无法初始化 TLS。")?;
     // A user-supplied CA replaces the default set. Leave peer, DNS/IP
@@ -65,18 +60,27 @@ fn build(value: &Value) -> Result<TlsConnector> {
             .and_then(|_| builder.check_private_key())
             .map_err(|_| "TLS 客户端证书和私钥不匹配。")?;
     }
-    let config = builder.build().configure().map_err(|_| "无法配置 TLS。")?;
-    Ok(TlsConnector::new(config, server_name))
+    builder
+        .build()
+        .configure()
+        .map_err(|_| "无法配置 TLS。".to_owned())
+}
+
+pub(super) async fn config(value: &Value) -> Result<openssl::ssl::ConnectConfiguration> {
+    let value = value.clone();
+    tokio::task::spawn_blocking(move || build(&value))
+        .await
+        .map_err(|_| "无法初始化 TLS。")?
 }
 
 pub(super) async fn connector(value: &Value) -> Result<Option<TlsConnector>> {
     if value["tls"] != true {
         return Ok(None);
     }
-    // Native trust-store enumeration and encrypted key decoding can block.
-    let value = value.clone();
-    tokio::task::spawn_blocking(move || build(&value))
-        .await
-        .map_err(|_| "无法初始化 TLS。")?
-        .map(Some)
+    let name = if field(value, "servername").is_empty() {
+        hostname(value, "host")?
+    } else {
+        hostname(value, "servername")?
+    };
+    Ok(Some(TlsConnector::new(config(value).await?, name)))
 }
