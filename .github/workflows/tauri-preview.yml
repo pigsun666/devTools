@@ -20,7 +20,7 @@ jobs:
         # Use [tauri-windows-gnu] to request only the Windows cross-build.
         include: >-
           ${{ fromJSON(contains(github.event.head_commit.message, '[tauri-windows-gnu]') &&
-            '[{"platform":"Windows-x64", "os":"ubuntu-24.04", "bundle":"nsis", "args":"--target x86_64-pc-windows-gnu"}]' ||
+            '[{"platform":"Windows-x64", "os":"ubuntu-26.04", "bundle":"nsis", "args":"--target x86_64-pc-windows-gnu"}]' ||
             '[
               {"platform":"Windows-x64", "os":"windows-2025", "bundle":"nsis"},
               {"platform":"macOS-x64", "os":"macos-26-intel", "bundle":"app"},
@@ -54,6 +54,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y g++-mingw-w64-x86-64-win32 nsis
+          test -r /usr/share/nsis/Include/Win/RestartManager.nsh
           rustup target add x86_64-pc-windows-gnu
           echo 'CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc' >> "$GITHUB_ENV"
           echo 'CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc' >> "$GITHUB_ENV"

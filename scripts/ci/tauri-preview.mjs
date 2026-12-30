@@ -47,7 +47,9 @@ if (windows) {
   if (cross) {
     const contents = run('7z', 'l', installer);
     assert.match(contents, /WebView2Loader\.dll/i, 'Missing WebView2Loader.dll');
-    const imports = run('x86_64-w64-mingw32-objdump', '-p', join(release, binary + '.exe'));
+    // The full PE dump includes tens of MiB of exception tables. Stream only imports.
+    const imports = run('bash', '-eo', 'pipefail', '-c',
+      'x86_64-w64-mingw32-objdump -p "$1" | grep "DLL Name:"', 'imports', join(release, binary + '.exe'));
     for (const [, dll] of imports.matchAll(/DLL Name:\s+(lib(?:gcc|winpthread|stdc\+\+)\S*\.dll)/gi)) {
       assert.ok(contents.toLowerCase().includes(dll.toLowerCase()), 'Missing ' + dll);
     }
