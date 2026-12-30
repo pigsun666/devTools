@@ -16,7 +16,7 @@
 
 Mac 用户可从苹果菜单打开「关于本机」，查看「芯片」或「处理器」。Windows 用户可在「设置 → 系统 → 系统信息」查看系统类型。
 
-**首次安装前请注意**，v0.2.15 未使用 Windows 发布者证书签名，也未经 Apple 公证，系统可能提示无法验证开发者。请从本仓库下载并核对下方的校验值。如果文件来源不明、校验值不同，或设备策略禁止安装，请停止安装。
+**首次安装前请注意**，v0.2.16 未使用 Windows 发布者证书签名，也未经 Apple 公证，系统可能提示无法验证开发者。请从本仓库下载并核对下方的校验值。如果文件来源不明、校验值不同，或设备策略禁止安装，请停止安装。
 
 ### Windows
 
@@ -39,13 +39,13 @@ Mac 用户可从苹果菜单打开「关于本机」，查看「芯片」或「�
 **Windows PowerShell**
 
 ```powershell
-Get-FileHash -Algorithm SHA256 '.\DevTools-Workbench-0.2.15-Setup-x64.exe' | Select-Object -ExpandProperty Hash
+Get-FileHash -Algorithm SHA256 '.\DevTools-Workbench-0.2.16-Setup-x64.exe' | Select-Object -ExpandProperty Hash
 ```
 
 **macOS 终端**
 
 ```sh
-shasum -a 256 DevTools-Workbench-0.2.15-macOS-arm64.dmg
+shasum -a 256 DevTools-Workbench-0.2.16-macOS-arm64.dmg
 ```
 
 ### 升级与数据

@@ -1,7 +1,7 @@
 {
   "name": "devtools-workbench",
   "productName": "DevTools Workbench",
-  "version": "0.2.15",
+  "version": "0.2.16",
   "description": "A local desktop workbench for PostgreSQL, Redis and Kafka",
   "author": "DevTools Workbench",
   "private": true,
