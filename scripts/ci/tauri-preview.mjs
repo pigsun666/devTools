@@ -14,8 +14,9 @@ assert.equal(version, config.version);
 assert.match(revision, /^[a-f0-9]{40}$/);
 const windows = target === 'Windows-x64';
 assert.ok(windows || target === 'macOS-x64' || target === 'macOS-arm64');
-assert.equal(process.platform, windows ? 'win32' : 'darwin');
-const release = resolve('src-tauri/target/release');
+const cross = windows && process.platform === 'linux';
+if (!cross) assert.equal(process.platform, windows ? 'win32' : 'darwin');
+const release = resolve('src-tauri/target', cross ? 'x86_64-pc-windows-gnu' : '', 'release');
 const out = 'out/tauri-preview';
 const name = `DevTools-Workbench-Tauri-${version}-test-${revision.slice(0, 7)}-${target}`;
 const installer = join(out, name + (windows ? '-setup.exe' : '.dmg'));
@@ -43,6 +44,14 @@ if (windows) {
   assert.equal(files.length, 1, 'Expected one Tauri NSIS installer');
   copyFileSync(join(folder, files[0]), installer);
   run('7z', 't', installer);
+  if (cross) {
+    const contents = run('7z', 'l', installer);
+    assert.match(contents, /WebView2Loader\.dll/i, 'Missing WebView2Loader.dll');
+    const imports = run('x86_64-w64-mingw32-objdump', '-p', join(release, binary + '.exe'));
+    for (const [, dll] of imports.matchAll(/DLL Name:\s+(lib(?:gcc|winpthread|stdc\+\+)\S*\.dll)/gi)) {
+      assert.ok(contents.toLowerCase().includes(dll.toLowerCase()), 'Missing ' + dll);
+    }
+  }
 } else {
   const app = config.productName + '.app';
   const source = join(release, 'bundle', 'macos', app);
