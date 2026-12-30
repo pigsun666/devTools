@@ -528,9 +528,8 @@ export function App() {
       if (item.id === tabId) return [];
       return item.type === 'connection' && item.summary.id === summary.id ? [disconnectedTab({ ...item, summary, revision: item.revision + 1 })] : [item];
     }));
-    const message = isPgPrototype ? '已保存至本次会话' : '已加密保存';
-    setStatus(`连接配置${message}`);
-    toast.success(`「${summary.name}」${message}`);
+    setStatus('连接配置已加密保存');
+    toast.success(`「${summary.name}」已加密保存`);
     open(summary);
   }
 
@@ -763,7 +762,7 @@ export function App() {
         <div className="titlebar-brand">
           <span className="brand-dot" aria-hidden="true" />
           <span>DevTools</span>
-          <span className="pg-muted">· {isPgPrototype ? 'PG 原型' : toolLabels[tool]}</span>
+          <span className="pg-muted">· {toolLabels[tool]}</span>
         </div>
 
         <div className="titlebar-center">
@@ -831,8 +830,8 @@ export function App() {
             <div className="controls">
               {tool === 'postgres' && (
                 <>
-                  <IconButton icon={FileUp} label="导入 PostgreSQL 连接配置" disabled={isPgPrototype || request.pending} onClick={importProfiles} />
-                  <IconButton icon={FileDown} label="导出 PostgreSQL 连接配置" disabled={isPgPrototype || request.pending || !summaries.some(item => item.tool === 'postgres')} onClick={exportProfiles} />
+                  <IconButton icon={FileUp} label="导入 PostgreSQL 连接配置" disabled={request.pending} onClick={importProfiles} />
+                  <IconButton icon={FileDown} label="导出 PostgreSQL 连接配置" disabled={request.pending || !summaries.some(item => item.tool === 'postgres')} onClick={exportProfiles} />
                 </>
               )}
               <IconButton icon={Plus} label="新建连接" title={`新建连接 (${formatShortcut(['mod', 'N'])})`} onClick={create} />
@@ -885,8 +884,7 @@ export function App() {
                 filterInput.current?.focus();
               }} />}
               <IconButton icon={CaseSensitive} label="区分大小写" size={16} aria-pressed={matchCase} onClick={() => setMatchCase(value => !value)} />
-              {isPgPrototype ? <span title="仅限本机只读连接"><LockKeyhole size={12} aria-label="仅限本机只读连接" /></span>
-                : <span title="本地加密存储"><LockKeyhole size={12} aria-label="本地加密存储" /></span>}
+              <span title="本地加密存储"><LockKeyhole size={12} aria-label="本地加密存储" /></span>
             </div>
           ) : <div className="sidebar-footer"><LockKeyhole size={12} />本地加密存储</div>}
         </aside>
@@ -1132,7 +1130,7 @@ export function App() {
           <span>
             <i className={`status-dot ${error ? 'error' : ready && (tool !== 'postgres' || connectedCount) ? 'ready' : ''}`} />
             {ready && tool === 'postgres' && `已连接 ${connectedCount} 个数据库 · `}
-            {isPgPrototype ? '本机只读 · 仅保存至本次会话' : ready ? `${summaries.length} 个本地配置` : '本地配置'}
+            {ready ? `${summaries.length} 个本地配置` : '本地配置'}
           </span>
         </div>
       </footer>
@@ -1317,9 +1315,9 @@ function ConnectionWorkspace({
       {(production || session?.readOnly) && (
         <Button
           className="session-mode"
-          disabled={isPgPrototype || working}
+          disabled={working}
           onClick={() => session?.readOnly ? setConfirm(true) : setWritable()}
-          title={isPgPrototype ? '原型仅支持只读查询' : session?.readOnly ? '启用写入' : '切回只读'}
+          title={session?.readOnly ? '启用写入' : '切回只读'}
         >
           <LockKeyhole size={12} />{production ? '生产 · ' : ''}{session?.readOnly ? '只读' : '可写'}
         </Button>

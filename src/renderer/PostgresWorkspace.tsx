@@ -1,4 +1,3 @@
-import { isPgPrototype } from './tauri-bridge';
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ArrowDownUp, Copy, FileCode2, FolderTree, PanelRight, PencilRuler, Plus, RefreshCw, Search, Table2 } from 'lucide-react';
 import { bridge, Button, Confirm, IconButton, Notice, runAction, Skeleton, toast, useRequest, copyText } from './ui';
@@ -430,7 +429,7 @@ export function PostgresWorkspace({
               <Button
                 kind="ghost"
                 size="sm"
-                disabled={isPgPrototype || dirty || activeOperation}
+                disabled={dirty || activeOperation}
                 onClick={() => { setCreate(false); setView('design'); }}
               >
                 <PencilRuler size={14} />设计表

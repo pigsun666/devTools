@@ -1,8 +1,4 @@
-import { isPgPrototype } from './tauri-bridge';
 import { toolOrder, type Tool } from '../shared/contracts';
-
-// Keep SQL, history and open tabs out of persistent storage in the session-only prototype.
-function workspaceStorage() { return isPgPrototype ? sessionStorage : localStorage; }
 
 const LAYOUT_KEY = 'devtools.layout.v2';
 const QUERY_DRAFT_PREFIX = 'devtools.queryDrafts.v2:';
@@ -40,7 +36,7 @@ const defaultLayout: LayoutState = {
 
 export function loadLayoutState(): LayoutState {
   try {
-    const raw = workspaceStorage().getItem(LAYOUT_KEY);
+    const raw = localStorage.getItem(LAYOUT_KEY);
     if (!raw) return defaultLayout;
     const parsed = JSON.parse(raw) as Partial<LayoutState>;
     const tool = parsed.tool && toolOrder.includes(parsed.tool) ? parsed.tool : 'postgres';
@@ -61,7 +57,7 @@ export function loadLayoutState(): LayoutState {
 
 export function saveLayoutState(state: LayoutState) {
   try {
-    workspaceStorage().setItem(LAYOUT_KEY, JSON.stringify(state));
+    localStorage.setItem(LAYOUT_KEY, JSON.stringify(state));
   } catch {
     /* Ignore storage quota errors */
   }
@@ -93,7 +89,7 @@ function draftPrefix(connectionId: string, database: string) {
 }
 
 function readDrafts(key: string, legacyKey?: string): PersistedQueryStore | undefined {
-  const raw = workspaceStorage().getItem(key) ?? (legacyKey && workspaceStorage().getItem(legacyKey));
+  const raw = localStorage.getItem(key) ?? (legacyKey && localStorage.getItem(legacyKey));
   if (!raw) return;
   const parsed = JSON.parse(raw) as Partial<PersistedQueryStore>;
   if (!Array.isArray(parsed.queries) || !parsed.queries.length ||
@@ -116,7 +112,7 @@ export function serializeQueryDrafts(activeId: string, queries: PersistedQueryTa
 }
 
 export function saveQueryDrafts(connectionId: string, database: string, scope: string, snapshot: string) {
-  workspaceStorage().setItem(draftPrefix(connectionId, database) + scope, snapshot);
+  localStorage.setItem(draftPrefix(connectionId, database) + scope, snapshot);
 }
 
 export function moveQueryDrafts(connectionId: string, database: string, from: string, to: string) {
@@ -131,7 +127,7 @@ export function moveQueryDrafts(connectionId: string, database: string, from: st
   }
   const activeId = source.activeId ?? queries[0].id;
   saveQueryDrafts(connectionId, database, to, serializeQueryDrafts(activeId, queries));
-  workspaceStorage().removeItem(draftPrefix(connectionId, database) + from);
+  localStorage.removeItem(draftPrefix(connectionId, database) + from);
   return { activeId, queries };
 }
 
@@ -139,7 +135,7 @@ export function renameTableDrafts(connectionId: string, database: string | undef
   previous: { schema: string; name: string }, next: { schema: string; name: string }) {
   if (!database) return;
   const prefix = draftPrefix(connectionId, database);
-  const scopes = Object.keys(workspaceStorage()).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+  const scopes = Object.keys(localStorage).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
   for (const scope of scopes) {
     const [schema, kind, name, identity, command] = JSON.parse(scope);
     if (schema !== previous.schema || kind !== 'table' || name !== previous.name) continue;
@@ -152,8 +148,8 @@ function historyKey(connectionId: string, database: string) {
 }
 
 export function loadQueryHistory(connectionId: string, database: string): QueryHistoryEntry[] {
-  const raw = workspaceStorage().getItem(historyKey(connectionId, database)) ??
-    workspaceStorage().getItem(`${QUERY_DRAFT_PREFIX}${connectionId}:${database}`);
+  const raw = localStorage.getItem(historyKey(connectionId, database)) ??
+    localStorage.getItem(`${QUERY_DRAFT_PREFIX}${connectionId}:${database}`);
   if (!raw) return [];
   const { history } = JSON.parse(raw);
   if (history === undefined) return [];
@@ -166,6 +162,6 @@ export function loadQueryHistory(connectionId: string, database: string): QueryH
 export function appendQueryHistory(connectionId: string, database: string, entry: QueryHistoryEntry) {
   // 同库多个工作区共享历史，仅在实际新增时读取、追加，切库或编辑文本均不写入。
   const history = [entry, ...loadQueryHistory(connectionId, database)].slice(0, 100);
-  workspaceStorage().setItem(historyKey(connectionId, database), JSON.stringify({ history }));
+  localStorage.setItem(historyKey(connectionId, database), JSON.stringify({ history }));
   return history;
 }

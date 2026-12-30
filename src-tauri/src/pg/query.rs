@@ -1,7 +1,9 @@
-use super::{db_error, Client, Result, ToSql, Value};
+use super::{db_error, quote, Client, Control, Result, Scope, ToSql, Value};
 use futures_util::TryStreamExt;
+use regex::Regex;
 use serde_json::json;
 use std::pin::pin;
+use std::sync::LazyLock;
 use tokio_postgres::{types::Type, SimpleQueryMessage};
 
 const MAX_ROWS: usize = 10_000;
@@ -23,7 +25,7 @@ impl Default for Budget {
 }
 
 impl Budget {
-    fn keep(&mut self, row: &Value) -> bool {
+    pub(super) fn keep(&mut self, row: &Value) -> bool {
         if self.rows == 0 || self.bytes == 0 {
             return false;
         }
@@ -40,7 +42,7 @@ impl Budget {
 
 // The renderer supplies statement boundaries for scripts, but never the permission check.
 // The server's extended protocol separately enforces exactly one statement per execution.
-fn keyword(mut text: &str) -> &str {
+fn skip_comments(mut text: &str) -> &str {
     loop {
         text = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
         if let Some(rest) = text.strip_prefix("--") {
@@ -65,12 +67,17 @@ fn keyword(mut text: &str) -> &str {
             }
             text = &rest[pos..];
         } else {
-            return &text[..text
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
-                .count()];
+            return text;
         }
     }
+}
+
+fn keyword(sql: &str) -> &str {
+    let text = skip_comments(sql);
+    &text[..text
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+        .count()]
 }
 
 fn cell(value: Option<&str>, typ: Option<&Type>) -> Value {
@@ -85,8 +92,8 @@ fn cell(value: Option<&str>, typ: Option<&Type>) -> Value {
     }
 }
 
-fn result(headers: Vec<String>, rows: Vec<Value>, count: u64, command: &str) -> Value {
-    let truncated = rows.len() as u64 != count;
+pub(super) fn result(headers: Vec<String>, rows: Vec<Value>, count: u64, command: &str) -> Value {
+    let truncated = !headers.is_empty() && rows.len() as u64 != count;
     let mut output =
         json!({"rowCount":count, "command":command, "truncated":truncated, "transaction":false});
     output["headers"] = headers.into();
@@ -150,94 +157,252 @@ pub(super) async fn read_cursor(
     Ok(result(headers, rows, seen, "SELECT"))
 }
 
-async fn read(client: &Client, sql: &str, explain: bool, budget: &mut Budget) -> Result<Value> {
-    let command = keyword(sql).to_ascii_uppercase();
-    if !matches!(
-        command.as_str(),
-        "SELECT" | "WITH" | "TABLE" | "VALUES" | "SHOW"
-    ) {
-        return Err("只读原型仅允许 SELECT、WITH、TABLE、VALUES 和 SHOW。".into());
+// Resolve only a simple unqualified SELECT. A schema chosen in the editor,
+// existing search_path entries and explicit qualifications always take precedence.
+fn relation(sql: &str) -> Option<(&str, String, &str)> {
+    const NAME: &str = r#"(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z_0-9$]*)"#;
+    static SELECT: LazyLock<Regex> = LazyLock::new(|| {
+        let column = format!(r"(?:(?:{NAME})\s*\.\s*)?(?:\*|{NAME})");
+        let item = format!(r"(?:COUNT\s*\(\s*\*\s*\)|{column})(?:\s+AS\s+{NAME})?");
+        Regex::new(&format!(
+            r"(?is)^(\s*SELECT\s+(?:DISTINCT\s+)?{item}(?:\s*,\s*{item})*\s+FROM\s+)({NAME})(.*)$"
+        ))
+        .unwrap()
+    });
+    static TAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+        r"(?is)^(?:\s+(?:AS\s+)?{NAME})?(?:\s+(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|FETCH)\b[^;]*)?\s*;?\s*$")).unwrap()
+    });
+    static COMPLEX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\b(?:SELECT|JOIN|UNION|INTERSECT|EXCEPT|FOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE))\b").unwrap()
+    });
+    let (_, [before, raw, after]) = SELECT.captures(sql)?.extract();
+    if !TAIL.is_match(after)
+        || COMPLEX.is_match(after)
+        || matches!(raw.to_ascii_uppercase().as_str(), "ONLY" | "LATERAL")
+    {
+        return None;
     }
-    if explain || command == "SHOW" {
-        let text = if explain {
-            format!("EXPLAIN (FORMAT TEXT) {sql}")
-        } else {
-            sql.to_owned()
-        };
-        let statement = client.prepare(&text).await.map_err(db_error)?;
-        let headers = statement
-            .columns()
-            .iter()
-            .map(|c| c.name().to_string())
-            .collect();
-        let mut rows = Vec::new();
-        let entries = client.query(&statement, &[]).await.map_err(db_error)?;
-        for row in &entries {
-            let values = (0..row.len())
-                .map(|index| row.try_get::<_, Option<String>>(index))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(db_error)?;
-            let values = json!(values);
-            if !budget.keep(&values) {
-                break;
-            }
-            rows.push(values);
-        }
-        return Ok(result(
-            headers,
-            rows,
-            entries.len() as u64,
-            if explain { "EXPLAIN" } else { "SHOW" },
-        ));
-    }
-    let statement = client.prepare(sql).await.map_err(db_error)?;
-    let types: Vec<_> = statement
-        .columns()
-        .iter()
-        .map(|c| c.type_().clone())
-        .collect();
-    read_cursor(client, sql, &[], &types, budget).await
+    let name = if raw.starts_with('"') {
+        raw[1..raw.len() - 1].replace("\"\"", "\"")
+    } else {
+        raw.to_ascii_lowercase()
+    };
+    (name.len() <= 63).then_some((before, name, after))
 }
 
-pub(super) async fn execute(client: &Client, action: &str, input: &Value) -> Result<Value> {
-    let sql = input["sql"]
+async fn resolve(client: &Client, sql: &str) -> Result<Option<(String, String)>> {
+    let Some((before, name, after)) = relation(sql) else {
+        return Ok(None);
+    };
+    let candidates=client.query(
+        "SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relname = $2 AND c.relkind IN ('r','p','v','m','f') AND n.nspname <> 'information_schema'
+           AND pg_catalog.left(n.nspname,3) <> 'pg_' AND pg_catalog.has_schema_privilege(n.oid,'USAGE')
+           AND pg_catalog.to_regclass($1) IS NULL ORDER BY n.nspname LIMIT 6",
+        &[&quote(&name),&name]).await.map_err(db_error)?;
+    let names: Vec<_> = candidates
+        .iter()
+        .take(5)
+        .map(|row| format!("{}.{}", quote(row.get(0)), quote(&name)))
+        .collect();
+    match names.as_slice() {
+        [] => Ok(None),
+        [table] => Ok(Some((format!("{before}{table}{after}"), table.clone()))),
+        _ => Err(format!(
+            "找到同名表「{name}」，请明确表名或选择 Schema：{}{}。",
+            names.join("、"),
+            if candidates.len() > 5 { "等" } else { "" }
+        )),
+    }
+}
+
+fn checked_sql(input: &Value) -> Result<&str> {
+    input["sql"]
         .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= MAX_SQL)
-        .ok_or("请输入不超过 1 MiB 的查询。")?;
-    if input["analyze"] == true || !input["destinationId"].is_null() {
-        return Err("此原型不支持 ANALYZE 或导出脚本。".into());
+        .filter(|s| !s.trim().is_empty() && s.len() <= MAX_SQL && !s.contains('\0'))
+        .ok_or_else(|| "请输入不超过 1 MiB 的 SQL。".into())
+}
+
+fn check_command(command: &str, restricted: bool) -> Result<()> {
+    match command {
+        "" => Err("请输入要执行的 SQL 语句。".into()),
+        "BEGIN" | "START" | "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "PREPARE" => {
+            Err("请使用工作区的事务操作，或将事务控制语句成对放在脚本首尾。".into())
+        }
+        "SELECT" | "WITH" | "TABLE" | "VALUES" | "SHOW" => Ok(()),
+        _ if restricted => Err(format!("只读模式不允许执行 {command}。")),
+        _ => Ok(()),
     }
-    let mut budget = Budget::default();
-    if action != "script" {
-        return read(client, sql, action == "explain", &mut budget).await;
+}
+
+async fn stream(
+    client: &Client,
+    sql: &str,
+    manual: bool,
+    budget: &mut Budget,
+    control: &Control,
+) -> Result<Value> {
+    let command = keyword(sql).to_ascii_uppercase();
+    // Parse before execution: PostgreSQL rejects a second command and supplies
+    // the types needed to preserve duplicate names, arrays and numeric precision.
+    let statement = client.prepare(sql).await.map_err(db_error)?;
+    control.check()?;
+    let mut headers = Vec::new();
+    let mut rows = Vec::new();
+    let mut count = 0;
+    if statement.columns().is_empty() {
+        count = client.execute(&statement, &[]).await.map_err(db_error)?;
+    } else {
+        let mut stream = pin!(client.simple_query_raw(sql).await.map_err(db_error)?);
+        while let Some(message) = stream.try_next().await.map_err(db_error)? {
+            // On Cancel, keep draining to the server's final status under the
+            // workspace deadline. No rows are retained after cancellation.
+            if control.check().is_err() {
+                continue;
+            }
+            match message {
+                SimpleQueryMessage::RowDescription(cols) => {
+                    headers = cols.iter().map(|c| c.name().to_owned()).collect()
+                }
+                SimpleQueryMessage::Row(row) => {
+                    count += 1;
+                    if budget.rows == 0 || budget.bytes == 0 {
+                        continue;
+                    }
+                    let row = Value::Array(
+                        (0..row.len())
+                            .map(|i| {
+                                cell(row.get(i), statement.columns().get(i).map(|c| c.type_()))
+                            })
+                            .collect(),
+                    );
+                    if budget.keep(&row) {
+                        rows.push(row);
+                    }
+                }
+                SimpleQueryMessage::CommandComplete(affected) => count = count.max(affected),
+                _ => {}
+            }
+        }
     }
-    let single = [json!({"text":sql, "line":1})];
-    let statements = input["statements"]
-        .as_array()
-        .map_or(&single[..], Vec::as_slice);
-    if statements.is_empty()
-        || statements.len() > 100
-        || statements
-            .iter()
-            .map(|item| item["text"].as_str().map_or(0, str::len))
-            .sum::<usize>()
-            > MAX_SQL
-    {
-        return Err("每次请运行 1 至 100 条只读查询，合计不超过 1 MiB。".into());
+    if !statement.columns().is_empty() {
+        control.check()?;
     }
-    let mut results = Vec::with_capacity(statements.len());
-    let line_offset = input["lineOffset"].as_u64().unwrap_or(0);
-    for (index, item) in statements.iter().enumerate() {
-        let line = line_offset.saturating_add(item["line"].as_u64().unwrap_or(1));
-        let text = item["text"].as_str().ok_or("查询格式错误。")?;
-        results.push(
-            read(client, text, false, &mut budget)
-                .await
-                .map_err(|e| format!("第 {} 条（第 {line} 行）执行失败：{e}", index + 1))?,
-        );
-    }
-    let mut output = json!({"statementCount":results.len(), "transaction":false,
-        "catalogChanged":false, "outcome":"rolledBack"});
-    output["results"] = Value::Array(results);
+    let mut output = result(
+        headers,
+        rows,
+        count,
+        match command.as_str() {
+            "TABLE" | "VALUES" | "WITH" => "SELECT",
+            _ => &command,
+        },
+    );
+    output["transaction"] = json!(manual);
     Ok(output)
+}
+
+impl Scope {
+    pub(super) async fn query(
+        &mut self,
+        client: &Client,
+        action: &str,
+        input: &Value,
+        control: &Control,
+    ) -> Result<Value> {
+        let sql = checked_sql(input)?;
+        let command = keyword(sql).to_ascii_uppercase();
+        let analyze = input["analyze"] == true;
+        check_command(&command, self.restricted())?;
+        if self.restricted() && analyze {
+            return Err("只读模式仅允许查询和普通执行计划。".into());
+        }
+        let manual = self.transaction.is_some();
+        // Pin a pooled connection for every schema-scoped statement. Unscoped
+        // writable commands like VACUUM may require PostgreSQL autocommit.
+        let scoped = !manual
+            && (self.read_only
+                || self.schema.is_some()
+                || matches!(
+                    command.as_str(),
+                    "SELECT"
+                        | "SHOW"
+                        | "WITH"
+                        | "VALUES"
+                        | "TABLE"
+                        | "INSERT"
+                        | "UPDATE"
+                        | "DELETE"
+                        | "MERGE"
+                ));
+        let response = async {
+            if scoped {
+                self.begin(client, None).await?;
+            }
+            let resolved = if input["autoSchema"] == true
+                && self.schema.is_none()
+                && !manual
+                && command == "SELECT"
+                && !analyze
+            {
+                resolve(client, sql).await?
+            } else {
+                None
+            };
+            let statement = resolved.as_ref().map_or(sql, |(text, _)| text.as_str());
+            let explain;
+            let text = if action == "explain" {
+                explain = format!(
+                    "EXPLAIN ({}FORMAT TEXT) {statement}",
+                    if analyze { "ANALYZE, " } else { "" }
+                );
+                &explain
+            } else {
+                statement
+            };
+            control.check()?;
+            let mut output = stream(client, text, manual, &mut Budget::default(), control).await?;
+            if let Some((_, name)) = resolved {
+                output["resolvedRelation"] = json!(name);
+            }
+            Ok(output)
+        }
+        .await;
+        if scoped {
+            if response.is_err() || self.read_only {
+                self.rollback(client).await?;
+            } else if let Err(e) = control.finishing() {
+                self.rollback(client).await?;
+                return Err(e);
+            } else {
+                self.commit(client).await?;
+            }
+        }
+        response
+    }
+}
+
+mod script;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unqualified_selects_only() {
+        assert_eq!(
+            relation("SELECT COUNT(*) AS n FROM \"A\"\"b\" WHERE id > 0;")
+                .unwrap()
+                .1,
+            "A\"b"
+        );
+        for sql in [
+            "SELECT * FROM public.orders",
+            "SELECT * FROM foo JOIN bar ON true",
+            "SELECT * FROM a WHERE x IN (SELECT 1)",
+            "SELECT * FROM foo FOR UPDATE",
+        ] {
+            assert!(relation(sql).is_none(), "{sql}");
+        }
+    }
 }

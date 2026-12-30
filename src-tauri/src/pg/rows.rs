@@ -61,11 +61,34 @@ fn pagination(input: &Value, key: &str, fallback: u64, min: u64, max: u64) -> Re
         .ok_or_else(|| "分页参数无效。".into())
 }
 
-pub(super) async fn browse(client: &Client, input: &Value) -> Result<Value> {
+pub(super) struct Selection<'a> {
+    pub(super) sql: String,
+    params: Vec<Filter<'a>>,
+    columns: Vec<Value>,
+    keys: Vec<String>,
+}
+
+impl Selection<'_> {
+    pub(super) fn args(&self) -> Vec<&(dyn ToSql + Sync)> {
+        self.params
+            .iter()
+            .map(|p| p as &(dyn ToSql + Sync))
+            .collect()
+    }
+}
+
+// Both the grid and the full export use exactly the same predicates, sort
+// rules and deterministic tie breakers. Only the grid adds pagination.
+pub(super) async fn select<'a>(
+    client: &Client,
+    input: &'a Value,
+    projection: Option<&[&str]>,
+) -> Result<Selection<'a>> {
     let schema = name(input, "schema")?;
     let table = name(input, "table")?;
-    let limit = pagination(input, "limit", 100, 1, 500)?;
-    let offset = pagination(input, "offset", 0, 0, 10_000_000)?;
+    if !input["match"].is_null() && !matches!(input["match"].as_str(), Some("all" | "any")) {
+        return Err("筛选条件无效。".into());
+    }
     let columns = metadata(client, TABLE_INFO, &[&schema, &table]).await?;
     let kind = &columns.first().ok_or("未找到可浏览的表或视图。")?["relationKind"];
     let column_ref = |col: &str| -> Result<String> {
@@ -80,11 +103,28 @@ pub(super) async fn browse(client: &Client, input: &Value) -> Result<Value> {
         .collect();
     keys.sort_unstable();
     let keys = keys.into_iter().map(|(_, name)| name).collect::<Vec<_>>();
-    let mut sql = format!("SELECT t.* FROM {}.{} AS t", quote(schema), quote(table));
+    let fields = match projection {
+        None => "t.*".into(),
+        Some(names) => names
+            .iter()
+            .map(|c| column_ref(c))
+            .collect::<Result<Vec<_>>>()?
+            .join(", "),
+    };
+    let mut sql = format!(
+        "SELECT {fields} FROM {}.{} AS t",
+        quote(schema),
+        quote(table)
+    );
     let mut params = Vec::new();
     for (index, filter) in criteria(input, "filters")?.iter().enumerate() {
         let column = column_ref(name(filter, "column")?)?;
-        let any = filter["join"] == "or" || (filter["join"].is_null() && input["match"] == "any");
+        let any = match filter["join"].as_str() {
+            Some("or") => true,
+            Some("and") => false,
+            None if filter["join"].is_null() => input["match"] == "any",
+            _ => return Err("筛选条件无效。".into()),
+        };
         sql.push_str(if index == 0 {
             " WHERE "
         } else if any {
@@ -155,18 +195,27 @@ pub(super) async fn browse(client: &Client, input: &Value) -> Result<Value> {
             .into(),
         );
     }
-    sql.push_str(&format!(
-        " ORDER BY {} LIMIT {} OFFSET {offset}",
-        order.join(", "),
-        limit + 1
-    ));
-    let args = params
-        .iter()
-        .map(|p| p as &(dyn ToSql + Sync))
-        .collect::<Vec<_>>();
+    sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
+    let keys = keys.into_iter().map(str::to_owned).collect();
+    Ok(Selection {
+        sql,
+        params,
+        columns,
+        keys,
+    })
+}
+
+pub(super) async fn browse(client: &Client, input: &Value) -> Result<Value> {
+    let limit = pagination(input, "limit", 100, 1, 500)?;
+    let offset = pagination(input, "offset", 0, 0, 10_000_000)?;
+    let mut query = select(client, input, None).await?;
+    query
+        .sql
+        .push_str(&format!(" LIMIT {} OFFSET {offset}", limit + 1));
     let mut budget = Budget::default();
     budget.rows = limit as usize;
-    let mut result = read_cursor(client, &sql, &args, &[], &mut budget).await?;
+    let mut result = read_cursor(client, &query.sql, &query.args(), &[], &mut budget).await?;
+    let Selection { columns, keys, .. } = query;
     let visible = result["rows"].as_array().map_or(0, Vec::len);
     if visible == 0 && result["truncated"] == true {
         return Err("该行超过工作区显示大小限制。".into());

@@ -11,16 +11,19 @@ pub fn on_load(view: &Webview, page: &PageLoadPayload<'_>) {
         return;
     }
     let script = include_str!("../../scripts/bench-renderer.js");
-    let scenario = if std::env::var("DEVTOOLS_BENCH_SCENARIO").as_deref() == Ok("postgres") {
-        "postgres"
-    } else {
-        "idle"
+    let (scenario, after) = match std::env::var("DEVTOOLS_BENCH_SCENARIO").as_deref() {
+        Ok("postgres") => ("postgres", String::new()),
+        Ok("pg-smoke") => (
+            "postgres",
+            format!(".then({})", include_str!("../../scripts/pg-smoke.js")),
+        ),
+        _ => ("idle", String::new()),
     };
     let port = std::env::var("PGPORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(56413);
-    view.eval(format!("{script}('{scenario}',{port}).then(payload=>window.__TAURI__.core.invoke('bench_ready',{{payload}}))")).expect("benchmark eval");
+    view.eval(format!("{script}('{scenario}',{port}){after}.then(payload=>window.__TAURI__.core.invoke('bench_ready',{{payload}}))")).expect("benchmark eval");
 }
 
 #[tauri::command]

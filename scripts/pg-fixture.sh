@@ -27,9 +27,19 @@ CREATE TABLE public.bench_orders (id int PRIMARY KEY, label text, amount numeric
 INSERT INTO public.bench_orders SELECT n, '订单 '||n, n * 1.25, date '2026-01-01'+(n % 365), null FROM generate_series(1,10000) n;
 CREATE VIEW public.bench_recent AS SELECT * FROM public.bench_orders WHERE id > 9990;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO workbench;
-ALTER ROLE workbench SET default_transaction_read_only=on;
 ANALYZE;
 SQL
 touch "$base/seeded"
 fi
+psql -X -v ON_ERROR_STOP=1 -d workbench_bench <<'SQL'
+ALTER ROLE workbench RESET default_transaction_read_only;
+GRANT CREATE ON SCHEMA public TO workbench;
+CREATE SCHEMA IF NOT EXISTS bench_scope;
+CREATE SCHEMA IF NOT EXISTS bench_other;
+CREATE OR REPLACE VIEW bench_scope.scoped_items AS SELECT 42 AS id;
+CREATE OR REPLACE VIEW bench_scope.ambiguous_items AS SELECT 1 AS id;
+CREATE OR REPLACE VIEW bench_other.ambiguous_items AS SELECT 2 AS id;
+GRANT USAGE ON SCHEMA bench_scope, bench_other TO workbench;
+GRANT SELECT ON ALL TABLES IN SCHEMA bench_scope, bench_other TO workbench;
+SQL
 psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U workbench -d workbench_bench -c 'SELECT count(*) FROM bench_orders'

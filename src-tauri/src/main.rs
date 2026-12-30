@@ -2,7 +2,9 @@
 
 #[cfg(feature = "bench-hooks")]
 mod bench;
+mod files;
 mod pg;
+mod vault;
 mod workspace;
 
 use serde_json::Value;
@@ -29,6 +31,14 @@ fn main() {
         .invoke_handler(tauri::generate_handler![desktop, bench::bench_ready]);
     #[cfg(not(feature = "bench-hooks"))]
     let app = app.invoke_handler(tauri::generate_handler![desktop]);
-    app.run(tauri::generate_context!())
-        .expect("无法启动 PostgreSQL 原型");
+    let context = tauri::generate_context!();
+    #[cfg(feature = "bench-hooks")]
+    let context = {
+        let mut context = context;
+        if std::env::var_os("DEVTOOLS_BENCH_FILE").is_some() {
+            context.config_mut().app.windows[0].incognito = true;
+        }
+        context
+    };
+    app.run(context).expect("无法启动 PostgreSQL 原型");
 }
