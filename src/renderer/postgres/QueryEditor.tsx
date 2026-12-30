@@ -1,3 +1,4 @@
+import { isPgPrototype } from '../tauri-bridge';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import {
   AlignLeft,
@@ -365,7 +366,7 @@ export function QueryEditor({
       change({ name: item.name, savedId: item.id, savedSql: item.sql, savedDatabase: database });
       setSaved((items) => [item, ...items.filter((entry) => entry.id !== item.id)]);
       setSaveName(undefined);
-      toast.success('查询已保存在本机');
+      toast.success(isPgPrototype ? '查询已保存至本次会话' : '查询已保存在本机');
     });
   }
 
@@ -396,7 +397,7 @@ export function QueryEditor({
     editorMenu.show(event, [
       { label: selection ? '运行所选 SQL' : '运行当前语句', shortcut: formatShortcut(['mod', 'Enter']), disabled: blocked, action: () => execute('query', input) },
       { label: '运行整段 SQL', disabled: scriptBlocked, action: () => execute('script') },
-      { label: '运行整段并导出末条查询为 CSV…', disabled: scriptBlocked || transaction, action: () => execute('exportScript') },
+      { label: '运行整段并导出末条查询为 CSV…', disabled: isPgPrototype || scriptBlocked || transaction, action: () => execute('exportScript') },
       { label: selection ? '解释所选 SQL' : '解释当前语句', disabled: blocked, action: () => execute('explain', input) },
       { label: selection ? '格式化所选 SQL' : '格式化 SQL', shortcut: formatShortcut(['mod', 'shift', 'F']), disabled: !query.sql.trim() || formatting,
         separator: true, action: () => void formatSql(selection ? range : undefined) },
@@ -666,7 +667,7 @@ export function QueryEditor({
               <IconButton icon={RotateCcw} label="回滚事务" disabled={executionBlocked} onClick={() => transact('rollback')} />
             </>
           ) : (
-            <IconButton icon={PlayCircle} label="开始事务" disabled={executionBlocked} onClick={() => transact('begin')} />
+            <IconButton icon={PlayCircle} label="开始事务" disabled={isPgPrototype || executionBlocked} onClick={() => transact('begin')} />
           )}
         </div>
       </div>
@@ -694,7 +695,7 @@ export function QueryEditor({
       {saveName !== undefined && (
         <form className="pg-inline-form" onSubmit={(event) => { event.preventDefault(); save(); }}>
           <Field label="查询名称"><input className="input" autoFocus maxLength={160} value={saveName} onChange={(event) => setSaveName(event.target.value)} /></Field>
-          <Button type="submit" kind="primary" disabled={storage.pending || !saveName.trim()}>保存到本机</Button>
+          <Button type="submit" kind="primary" disabled={storage.pending || !saveName.trim()}>{isPgPrototype ? '保存到本次会话' : '保存到本机'}</Button>
           <Button onClick={() => setSaveName(undefined)}>取消</Button>
         </form>
       )}
@@ -778,7 +779,7 @@ export function QueryEditor({
         <div className="controls">
           {script && (
             <span className={script.outcome === 'pending' ? 'status-pill tx' : 'pg-muted'} role="status">
-              已执行 {script.statementCount} 条 · {outcomeLabels[script.outcome]}
+              已执行 {script.statementCount} 条 · {isPgPrototype && script.outcome === 'rolledBack' ? '只读查询完成' : outcomeLabels[script.outcome]}
             </span>
           )}
           {result && (
@@ -813,7 +814,7 @@ export function QueryEditor({
           <IconButton
             icon={Download}
             label={preview ? '当前仅有预览，不能导出完整结果' : script && resultFilter.trim() ? '导出筛选结果为 CSV' : '导出查询结果为 CSV'}
-            disabled={request.pending || !result?.headers.length || preview}
+            disabled={isPgPrototype || request.pending || !result?.headers.length || preview}
             onClick={exportResult}
           />
         </div>
@@ -821,7 +822,8 @@ export function QueryEditor({
 
       {preview && !exported && (
         <Notice kind="warning">
-          结果已截断。要导出完整数据，请将目标 SELECT 或 WITH 放在脚本末尾，结束手动事务后右键选择“运行整段并导出末条查询为 CSV…”。这会重新执行整个脚本。
+          {isPgPrototype ? '结果已截断。可使用 LIMIT 和 OFFSET 分批查看。'
+            : '结果已截断。要导出完整数据，请将目标 SELECT 或 WITH 放在脚本末尾，结束手动事务后右键选择“运行整段并导出末条查询为 CSV…”。这会重新执行整个脚本。'}
         </Notice>
       )}
 

@@ -18,7 +18,11 @@
     "package": "npm run build && electron-forge package",
     "make": "npm run build && electron-forge make",
     "make:win": "npm run package -- --platform=win32 --arch=x64 && node scripts/make-win.mjs",
-    "test:desktop": "npm run build && node scripts/desktop-smoke.mjs"
+    "test:desktop": "npm run build && node scripts/desktop-smoke.mjs",
+    "build:pg-ui": "vite build --mode prototype --outDir dist/pg-ui",
+    "make:pg": "tauri build",
+    "pretest:pg": "npm run build:pg-ui",
+    "test:pg": "cargo test --locked --manifest-path src-tauri/Cargo.toml --release"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",
@@ -46,6 +50,7 @@
     "@electron-forge/cli": "^7.10.2",
     "@electron-forge/maker-dmg": "^7.10.2",
     "@electron-forge/maker-squirrel": "^7.10.2",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/electron-squirrel-startup": "^1.0.2",
     "@types/node": "^24.0.0",
     "@types/pg": "^8.15.0",

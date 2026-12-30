@@ -1,3 +1,4 @@
+import { isPgPrototype } from '../tauri-bridge';
 import type { KeyboardEvent } from 'react';
 import { copyShortcut, useContextMenu, type MenuEntry } from '../ContextMenu';
 import { copyText, formatShortcut } from '../ui';
@@ -37,7 +38,8 @@ export function tableEntries(object: TableName | undefined, readOnly: boolean, r
     return [{
       label,
       action: () => run(command),
-      disabled: (!object && !['create', 'import', 'export'].includes(command)) ||
+      disabled: (isPgPrototype && !['data', 'ddl', 'copyDdl'].includes(command)) ||
+        (!object && !['create', 'import', 'export'].includes(command)) ||
         (readOnly && !['data', 'ddl', 'copyDdl', 'export'].includes(command)),
       separator: ['import', 'delete'].includes(command),
       danger: ['delete', 'truncate', 'drop'].includes(command),

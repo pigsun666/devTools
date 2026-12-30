@@ -1,3 +1,4 @@
+import { isPgPrototype } from './tauri-bridge';
 import { useState } from 'react';
 import { FlaskConical, Save, Square } from 'lucide-react';
 import {
@@ -65,6 +66,7 @@ export function ConnectionForm({ initial, beforeSave, onSaved, onCancel }: {
         .catch((error) => setSaveError(errorMessage(error))).finally(() => { release?.(); setSaving(false); });
     }}>
       <h2 className="wide">连接信息</h2>
+      {isPgPrototype && <p className="wide pg-muted">仅限本机 PostgreSQL 只读连接。退出后会清除连接、密码、SQL 草稿和查询历史。</p>}
       {input('name', '连接名称', { required: true, placeholder: '例如：本地开发', autoFocus: true })}
       {input('group', '分组')}
       <Field label="环境"><select disabled={!editable} value={draft.environment} onChange={(event) => set('environment', event.target.value as Connection['environment'])}>
@@ -119,9 +121,9 @@ export function ConnectionForm({ initial, beforeSave, onSaved, onCancel }: {
         </div>
       </details>}
       <h2 className="wide">安全选项</h2>
-      <CheckBox disabled={!editable} checked={draft.tls} onChange={(event) => set('tls', event.target.checked)}>启用 TLS</CheckBox>
+      <CheckBox disabled={isPgPrototype || !editable} checked={draft.tls} onChange={(event) => set('tls', event.target.checked)}>启用 TLS</CheckBox>
       {(tool === 'postgres' || (tool === 'redis' && !draft.redisCluster)) &&
-        <CheckBox disabled={!editable} checked={draft.ssh} onChange={(event) => set('ssh', event.target.checked)}>使用 SSH 隧道</CheckBox>}
+        <CheckBox disabled={isPgPrototype || !editable} checked={draft.ssh} onChange={(event) => set('ssh', event.target.checked)}>使用 SSH 隧道</CheckBox>}
       {draft.tls && <>
         {input('servername', 'SNI 主机名', { wide: true, placeholder: '默认使用连接主机' })}
         {pem('ca', '自定义 CA')}
@@ -148,7 +150,7 @@ export function ConnectionForm({ initial, beforeSave, onSaved, onCancel }: {
       {(saveError || request.error) && <div className="wide"><Notice kind="error" inline>{saveError || request.error}</Notice></div>}
       {tested && !request.error && <div className="wide"><Notice kind="success" inline>连接测试成功。</Notice></div>}
       <div className="controls form-actions wide">
-        <Button kind="primary" type="submit" disabled={!editable}><Save size={15} />{saving ? '正在加密保存…' : '加密保存'}</Button>
+        <Button kind="primary" type="submit" disabled={!editable}><Save size={15} />{isPgPrototype ? '保存到本次会话' : saving ? '正在加密保存…' : '加密保存'}</Button>
         {request.pending
           ? <Button onClick={() => void request.cancel()}><Square size={14} />取消测试</Button>
           : <Button disabled={saving} onClick={(event) => {

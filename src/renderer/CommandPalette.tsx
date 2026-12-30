@@ -1,3 +1,4 @@
+import { isPgPrototype } from './tauri-bridge';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Database, FileCode2, Moon, PanelLeft, PanelRight, Plus, Search, Sun, Table2, Terminal } from 'lucide-react';
 import { toolOrder, type ConnectionSummary, type Tool } from '../shared/contracts';
@@ -140,6 +141,7 @@ export function CommandPalette({
     );
 
     for (const toolName of toolOrder) {
+      if (isPgPrototype && toolName !== 'postgres') continue;
       list.push({
         id: `tool:${toolName}`,
         group: '切换工具',

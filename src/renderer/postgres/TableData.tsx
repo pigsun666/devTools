@@ -1,3 +1,4 @@
+import { isPgPrototype } from '../tauri-bridge';
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -482,7 +483,7 @@ export function TableData({ sessionId, object, readOnly, openTransfer, onDirty, 
           )}
         </div>
         <div className="command-group">
-          <IconButton icon={ArrowDownUp} label="导入／导出" disabled={!result || editing || request.pending} onClick={() => openTransfer(criteria, visibleColumns)} />
+          <IconButton icon={ArrowDownUp} label="导入／导出" disabled={isPgPrototype || !result || editing || request.pending} onClick={() => openTransfer(criteria, visibleColumns)} />
         </div>
       </div>
 

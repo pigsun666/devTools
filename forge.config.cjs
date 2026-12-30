@@ -23,7 +23,7 @@ module.exports = {
     appBundleId: 'dev.devtools.workbench',
     executableName: 'DevTools Workbench',
     ignore: [
-      /^\/(?:src|tests|scripts|resources|out|\.github|\.cache|\.env[^/]*)(?:\/|$)/,
+      /^\/(?:src|src-tauri|tests|scripts|resources|out|\.github|\.cache|\.env[^/]*)(?:\/|$)/,
       /\/node_modules\/cpu-features(?:\/|$)/,
       /\/node_modules\/ssh2\/lib\/protocol\/crypto\/build(?:\/|$)/,
       /^\/(?:tsconfig.*\.json|vite\.config\.mjs|compose\.test\.yml|PRODUCT\.md|README\.md)$/,
