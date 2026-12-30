@@ -964,6 +964,41 @@ details:not([open]) .group-chevron { transform: rotate(-90deg); }
 .pg-desktop .sidebar-heading .controls { gap: 2px; }
 .pg-sidebar-filter { padding: 0 10px 7px; }
 .pg-sidebar-filter .input { width: 100%; background: var(--bg-2); }
+.pg-object-filter {
+  flex: none;
+  gap: 3px;
+  padding: 5px 8px 5px 12px;
+  background: var(--bg-2);
+}
+.pg-object-filter:focus-within { border-top-color: var(--accent-border); }
+.pg-object-filter:focus-within > svg { color: var(--accent-text); }
+.pg-object-filter input {
+  min-width: 0;
+  flex: 1;
+  padding: 4px 3px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-1);
+  font-size: var(--fs-sm);
+}
+.pg-object-filter input:focus-visible { outline: none; }
+.pg-object-filter input::placeholder { color: var(--fg-3); }
+.pg-object-filter .icon-button { width: 24px; height: 24px; min-height: 24px; }
+.pg-object-filter .icon-button[aria-pressed="true"] { color: var(--accent-text); background: var(--bg-selected); }
+.pg-object-filter > span { display: flex; padding: 2px 1px 2px 7px; border-left: 1px solid var(--line); }
+.pg-filter-results { container-type: inline-size; }
+.pg-filter-results .pg-connection-tree { margin-left: 4px; }
+.pg-filter-results .pg-tree-children { margin-left: 6px; padding-left: 4px; }
+.pg-filter-results .pg-tree-line:not(:hover, :focus-within) > .icon-button:not(.pg-tree-disclosure) { display: none; }
+@container (max-width: 200px) {
+  .pg-filter-results .pg-tree-children { margin-left: 2px; padding-left: 2px; }
+  .pg-filter-results .pg-tree-toggle { gap: 3px; }
+  .pg-filter-results .pg-tree-line .pg-tree-copy { display: none; }
+}
+.pg-filter-results :is(.connection-group, .connection-entry):not(:has(.pg-connection-tree > *)),
+.pg-filter-results:has(.pg-connection-tree > *) > .sidebar-empty { display: none; }
+.pg-filter-count { color: var(--fg-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.pg-filter-results mark { color: #332900; background: #ffe36a; border-radius: 2px; }
 @media (min-width: 621px) {
   .desktop.pg-nav-hidden { grid-template-columns: minmax(0, 1fr); }
   .desktop.with-rail.pg-nav-hidden { grid-template-columns: 46px minmax(0, 1fr); }
@@ -979,8 +1014,7 @@ details:not([open]) .group-chevron { transform: rotate(-90deg); }
 .pg-tree-load-error { display: flex; align-items: center; }
 .connection-row .pg-connection-toggle { width: 20px; flex: 0 0 20px; margin-right: 0; opacity: 1; }
 .pg-connection-toggle svg,
-.pg-tree-disclosure svg,
-.pg-chevron { width: 12px; transition: transform var(--dur-fast) var(--ease-out); }
+.pg-tree-disclosure svg { width: 12px; transition: transform var(--dur-fast) var(--ease-out); }
 .pg-connection-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
 .pg-connection-toggle + .connection-open { padding-inline-start: 1px; }
 .pg-tree-line {
@@ -1009,7 +1043,28 @@ details:not([open]) .group-chevron { transform: rotate(-90deg); }
 }
 .pg-tree-toggle span, .pg-tree-object span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pg-tree-toggle[aria-expanded="true"] { color: var(--fg-1); }
-.pg-tree-toggle[aria-expanded="true"] .pg-chevron { transform: rotate(90deg); }
+.pg-tree-line:not(:hover, :focus-within, .pg-tree-selected) .pg-tree-copy { opacity: 0; }
+.connection-row:has(.connection-open:focus) { background: var(--bg-selected); }
+.connection-row[data-connected="false"] .connection-open,
+.connection-row[data-connected="false"] .connection-open svg,
+.pg-tree-line[data-connected="false"] .pg-tree-toggle,
+.pg-tree-line[data-connected="false"] .pg-tree-toggle .pg-object-icon,
+.pg-overview-list button[data-connected="false"],
+.pg-overview-list button[data-connected="false"] svg:first-child,
+.tab[data-connected="false"] .tab-name,
+.tab[data-connected="false"] .tab-name svg { color: var(--fg-3); }
+.pg-tree-line[data-connected="true"] .pg-tree-toggle,
+.connection-row[data-connected="true"] .connection-open,
+.pg-overview-list button[data-connected="true"] { color: var(--fg-1); font-weight: 500; }
+.pg-tree-line[data-connected="true"] .pg-tree-toggle .pg-object-icon,
+.connection-row[data-connected="true"] .connection-open svg,
+.pg-overview-list button[data-connected="true"] svg:first-child,
+.tab[data-connected="true"] .tab-name svg { color: var(--success); }
+.pg-tree-line[data-connected="true"] .pg-tree-toggle .pg-object-icon {
+  fill: color-mix(in srgb, var(--success) 20%, transparent);
+}
+.pg-tree-spinner { flex: none; color: var(--accent-text); animation: pg-connecting .8s linear infinite; }
+@keyframes pg-connecting { to { transform: rotate(360deg); } }
 .pg-tree-line > .icon-button { width: 22px; height: 22px; min-height: 22px; flex: 0 0 22px; }
 .pg-tree-line > .icon-button svg { width: 12px; }
 .pg-tree-line > .pg-tree-disclosure { width: 18px; flex-basis: 18px; }

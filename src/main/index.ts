@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { open as openFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
-import { blankConnection, type Connection, type DesktopBridge, type Tool } from '../shared/contracts';
+import { blankConnection, type Connection, type DesktopBridge, type PostgresSessionInfo, type Tool } from '../shared/contracts';
 import { openPostgres } from './postgres';
 import { openRedis } from './redis';
 import { openKafka, kafkaRequestBudgetMs } from './kafka';
@@ -19,13 +19,18 @@ const adapters: Record<Tool, (connection: Connection, signal: AbortSignal) => Pr
   postgres: openPostgres, redis: openRedis, kafka: openKafka,
 };
 
-type Session = { service: Service; connection: Connection; readOnly: boolean };
+type Session = { service: Service; connection: Connection; readOnly: boolean; tree: boolean };
 type Request = { controller: AbortController; session?: string };
 type Context = { sensitive: Connection[]; window: BrowserWindow };
 
 const sessions = new Map<string, Session>();
 const requests = new Map<string, Request>();
 const connectionRevisions = new Map<string, number>();
+const schemaList = z.object({ schemas: z.array(z.object({ name: z.string(), owner: z.string() })) });
+const databaseRequests = new Set<{ connectionId: string; database?: string; key: string; task: Promise<unknown> }>();
+const connectingDatabases = new Map<string, Promise<z.infer<typeof schemaList>>>();
+// An undefined database means the entire PostgreSQL connection is closing.
+const closingDatabases = new Map<string, string | undefined>();
 const exportDestinations = new Map<string, { sessionId: string; path: string }>();
 const activeExportPaths = new Set<string>();
 let window: BrowserWindow | undefined;
@@ -89,6 +94,7 @@ async function runRequest<T>(
   timeout: number | null,
   execute: (signal: AbortSignal) => Promise<T>,
   session?: string,
+  preserveFailure = false,
 ): Promise<T> {
   requestId.parse(key);
   if (requests.has(key)) throw new Error('请求 ID 已使用。');
@@ -99,7 +105,7 @@ async function runRequest<T>(
   try {
     return await execute(controller.signal);
   } catch (error) {
-    if (controller.signal.aborted) throw controller.signal.reason;
+    if (controller.signal.aborted && !preserveFailure) throw controller.signal.reason;
     throw error;
   } finally {
     clearTimeout(timer);
@@ -113,14 +119,32 @@ function findSession(raw: string): Session {
   return result;
 }
 
-async function closeSession(sessionId: string): Promise<void> {
-  id.parse(sessionId);
+function notifyPostgresSessions(lostSessionId?: string) {
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
+  const snapshot: PostgresSessionInfo[] = [];
+  for (const { connection, service } of sessions.values()) {
+    if (connection.tool === 'postgres' && !service.disconnected?.aborted) {
+      snapshot.push({ connectionId: connection.id, database: connection.database });
+    }
+  }
+  if (lostSessionId) window.webContents.send('workbench:postgresSessionLost', lostSessionId);
+  window.webContents.send('workbench:postgresSessionsChanged', snapshot);
+}
+
+function detachSession(sessionId: string) {
   const session = sessions.get(sessionId);
   if (!session) return;
   sessions.delete(sessionId);
   for (const [key, destination] of exportDestinations) {
     if (destination.sessionId === sessionId) exportDestinations.delete(key);
   }
+  return session;
+}
+
+async function closeSession(sessionId: string, notify = true): Promise<void> {
+  const session = detachSession(id.parse(sessionId));
+  if (!session) return;
+  if (notify && session.connection.tool === 'postgres') notifyPostgresSessions();
   for (const request of requests.values()) {
     if (request.session === sessionId) request.controller.abort(new Error('连接已关闭。'));
   }
@@ -131,6 +155,136 @@ async function invalidateConnection(connectionId: string) {
   connectionRevisions.set(connectionId, (connectionRevisions.get(connectionId) ?? 0) + 1);
   await Promise.allSettled([...sessions].filter(([, session]) => session.connection.id === connectionId)
     .map(([sessionId]) => closeSession(sessionId)));
+}
+
+function matchesDatabase(session: Session, connectionId: string, database?: string) {
+  const { connection } = session;
+  return connection.tool === 'postgres' && connection.id === connectionId &&
+    (database === undefined || connection.database === database);
+}
+
+const databaseKey = (connectionId: string, database: string) => JSON.stringify([connectionId, database]);
+
+async function runDatabaseRequest<T>(
+  connectionId: string, database: string | undefined, key: string, timeout: number,
+  execute: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const closing = closingDatabases.get(connectionId);
+  if (closingDatabases.has(connectionId) && (closing === undefined || closing === database)) {
+    throw new Error('数据库正在断开，请稍后重试。');
+  }
+  const task = runRequest(key, timeout, execute);
+  const pending = { connectionId, database, key, task };
+  databaseRequests.add(pending);
+  try {
+    return await task;
+  } finally {
+    databaseRequests.delete(pending);
+  }
+}
+
+async function databaseRequest<T>(
+  context: Context, rawId: string, rawDatabase: string, key: string, timeout: number,
+  execute: (target: Connection, revision: number | undefined, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const connectionId = id.parse(rawId);
+  const database = databaseName.parse(rawDatabase);
+  const revision = connectionRevisions.get(connectionId);
+  return runDatabaseRequest(connectionId, database, key, timeout, async signal => {
+    const connection = await vault.get(connectionId);
+    context.sensitive.push(connection);
+    signal.throwIfAborted();
+    if (connection.tool !== 'postgres') throw new Error('请选择 PostgreSQL 连接。');
+    return execute({ ...connection, database }, revision, signal);
+  });
+}
+
+async function prepareSession(connection: Connection, revision: number | undefined, signal: AbortSignal) {
+  await vault.markUsed(connection.id);
+  signal.throwIfAborted();
+  if (connectionRevisions.get(connection.id) !== revision) throw new Error('连接配置已变更，请重新连接。');
+}
+
+function registerSession(connection: Connection, service: Service, tree = false) {
+  if (service.disconnected?.aborted) throw new Error('连接已关闭，请重新连接。');
+  const readOnly = connection.environment === 'production';
+  const sessionId = randomUUID();
+  sessions.set(sessionId, { service, connection, readOnly, tree });
+  if (connection.tool === 'postgres') {
+    service.disconnected?.addEventListener('abort', () => {
+      if (!detachSession(sessionId)) return;
+      notifyPostgresSessions(sessionId);
+      // Let in-flight statements report their original failure and transaction outcome.
+      void service.close().catch(error => console.error('清理已断开的 PostgreSQL 会话失败', publicError(error, [connection])));
+    }, { once: true });
+    notifyPostgresSessions();
+  }
+  return { id: sessionId, readOnly };
+}
+
+async function openWorkspace(connection: Connection, revision: number | undefined, signal: AbortSignal, schema?: string) {
+  signal.throwIfAborted();
+  const service = schema === undefined ? await adapters[connection.tool](connection, signal) : await openPostgres(connection, signal, schema);
+  try {
+    await prepareSession(connection, revision, signal);
+    return registerSession(connection, service);
+  } catch (error) {
+    await service.close();
+    throw error;
+  }
+}
+
+async function connectTree(connection: Connection, revision: number | undefined, signal: AbortSignal) {
+  const tree = [...sessions.values()].find(session =>
+    session.tree && matchesDatabase(session, connection.id, connection.database) && !session.service.disconnected?.aborted);
+  // Never read the directory through a workspace transaction.
+  const service = tree?.service ?? await openPostgres(connection, signal);
+  let keep = !!tree;
+  try {
+    signal.throwIfAborted();
+    const result = schemaList.parse(await service.run('schemas', {}, signal, true));
+    signal.throwIfAborted();
+    if (tree) {
+      if (service.disconnected?.aborted) throw new Error('连接已关闭，请重新连接。');
+    } else {
+      await prepareSession(connection, revision, signal);
+      const connected = [...sessions.values()].some(session =>
+        matchesDatabase(session, connection.id, connection.database) && !session.service.disconnected?.aborted);
+      if (!connected) {
+        registerSession(connection, service, true);
+        keep = true;
+      }
+    }
+    return result;
+  } finally {
+    if (!keep) await service.close();
+  }
+}
+
+async function disconnectPostgres(context: Context, rawId: string, database?: string) {
+  const connectionId = id.parse(rawId);
+  if (closingDatabases.has(connectionId)) throw new Error('数据库正在断开。');
+  closingDatabases.set(connectionId, database);
+  try {
+    if (database === undefined) {
+      connectionRevisions.set(connectionId, (connectionRevisions.get(connectionId) ?? 0) + 1);
+    }
+    const pending = [...databaseRequests].filter(item => item.connectionId === connectionId &&
+      (database === undefined || item.database === database));
+    for (const item of pending) requests.get(item.key)?.controller.abort(new Error('数据库已断开。'));
+    const targets = [...sessions].filter(([, session]) => matchesDatabase(session, connectionId, database));
+    const closing = targets.map(([sessionId, session]) => {
+      context.sensitive.push(session.connection);
+      return closeSession(sessionId, false);
+    });
+    notifyPostgresSessions();
+    const results = await Promise.allSettled(closing);
+    await Promise.allSettled(pending.map(item => item.task));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  } finally {
+    closingDatabases.delete(connectionId);
+  }
 }
 
 function parseFor(context: Context, raw: unknown): Connection {
@@ -159,7 +313,7 @@ function registerHandlers() {
       });
     }
   });
-  on('writeClipboard', async (_context, value) => clipboard.writeText(z.string().max(2_000_000).parse(value)));
+  on('writeClipboard', async (_context, value) => clipboard.writeText(z.string().max(32 * 1024 * 1024, '复制内容过大，请缩小筛选范围。').parse(value)));
   on('listQueries', (_context, connection, database) => queries.list(id.parse(connection), databaseName.parse(database)));
   on('saveQuery', async (_context, raw) => {
     const query = queryInput.parse(raw);
@@ -215,7 +369,9 @@ function registerHandlers() {
       if (activeExportPaths.has(destination.path)) throw new Error('该文件正在导出，请选择其他保存位置。');
       activeExportPaths.add(destination.path);
       try {
-        const count = await writeTableCsv(destination.path, columns, format, signal, write => read(input, signal, write), rows => {
+        const lost = session.service.disconnected;
+        const exportSignal = lost ? AbortSignal.any([signal, lost]) : signal;
+        const count = await writeTableCsv(destination.path, columns, format, exportSignal, write => read(input, exportSignal, write), rows => {
           if (!context.window.isDestroyed()) context.window.webContents.send('workbench:tableExportProgress', key, rows);
         });
         exportDestinations.delete(destinationId);
@@ -255,18 +411,37 @@ function registerHandlers() {
     });
     return connections.length ? vault.importConnections(connections) : [];
   });
-  on('postgresCatalog', (context, key, database, operation, input, request) => runRequest(request, 25_000, async (signal) => {
-    const connection = await vault.get(id.parse(key));
-    context.sensitive.push(connection);
-    if (connection.tool !== 'postgres') throw new Error('请选择 PostgreSQL 连接。');
-    const action = z.enum(['schemas', 'objects', 'details', 'completion', 'completionColumns']).parse(operation);
-    const service = await openPostgres({ ...connection, database: databaseName.parse(database) }, signal);
-    try {
-      return await service.run(action, payload.parse(input), signal, true);
-    } finally {
-      await service.close();
-    }
-  }));
+  on('connectPostgresDatabase', (context, rawId, database, key) =>
+    databaseRequest(context, rawId, database, key, 25_000, async (target, revision, signal) => {
+      const scope = databaseKey(target.id, target.database);
+      const current = connectingDatabases.get(scope);
+      if (current) {
+        const result = await current;
+        signal.throwIfAborted();
+        return result;
+      }
+      const task = connectTree(target, revision, signal);
+      connectingDatabases.set(scope, task);
+      try {
+        return await task;
+      } finally {
+        connectingDatabases.delete(scope);
+      }
+    }));
+  on('disconnectPostgresDatabase', (context, rawId, database) =>
+    disconnectPostgres(context, rawId, databaseName.parse(database)));
+  on('disconnectPostgresConnection', (context, rawId) => disconnectPostgres(context, rawId));
+  on('postgresCatalog', (context, key, database, operation, input, request) =>
+    databaseRequest(context, key, database, request, 25_000, async (target, _revision, signal) => {
+      const action = z.enum(['schemas', 'objects', 'details', 'completion', 'completionColumns']).parse(operation);
+      const service = await openPostgres(target, signal);
+      try {
+        signal.throwIfAborted();
+        return await service.run(action, payload.parse(input), signal, true);
+      } finally {
+        await service.close();
+      }
+    }));
   on('list', () => vault.list());
   on('get', (_context, value) => vault.get(id.parse(value)));
   on('save', async (context, raw) => {
@@ -293,58 +468,70 @@ function registerHandlers() {
       }
     });
   });
-  on('listPostgresDatabases', (context, rawId, key) => runRequest(key, 20_000, async (signal) => {
+  on('listPostgresDatabases', (context, rawId, key) => {
     const connectionId = id.parse(rawId);
     const revision = connectionRevisions.get(connectionId);
-    const connection = await vault.get(connectionId);
-    context.sensitive.push(connection);
-    if (connection.tool !== 'postgres') throw new Error('请选择 PostgreSQL 连接。');
-    const service = await openPostgres(connection, signal);
-    try {
-      const names = z.array(z.string()).parse(await service.run('databases', {}, signal, true));
-      await vault.markUsed(connectionId);
+    return runDatabaseRequest(connectionId, undefined, key, 20_000, async signal => {
+      const connection = await vault.get(connectionId);
+      context.sensitive.push(connection);
       signal.throwIfAborted();
-      if (connectionRevisions.get(connectionId) !== revision) throw new Error('连接配置已变更，请重新连接。');
-      return names;
-    } finally {
-      await service.close();
-    }
-  }));
-  on('open', async (context, rawId, key, rawDatabase, rawSchema) => {
-    const connectionId = id.parse(rawId);
-    const revision = connectionRevisions.get(connectionId);
-    const connection = await vault.get(connectionId);
-    context.sensitive.push(connection);
-    return runRequest(key, kafkaRequestBudgetMs(connection, 20_000), async (signal) => {
-      signal.throwIfAborted();
-      const database = databaseName.optional().parse(rawDatabase);
-      const schema = databaseName.optional().parse(rawSchema);
-      if (schema !== undefined && (connection.tool !== 'postgres' || database === undefined)) throw new Error('请先选择 PostgreSQL 数据库。');
-      if (database !== undefined && connection.tool !== 'postgres') throw new Error('只有 PostgreSQL 支持选择数据库。');
-      const target = database === undefined ? connection : { ...connection, database };
-      const service = schema === undefined ? await adapters[target.tool](target, signal) : await openPostgres(target, signal, schema);
-      const readOnly = connection.environment === 'production';
-      const sessionId = randomUUID();
+      if (connection.tool !== 'postgres') throw new Error('请选择 PostgreSQL 连接。');
+      const service = await openPostgres(connection, signal);
       try {
-        await vault.markUsed(connection.id);
+        const names = z.array(z.string()).parse(await service.run('databases', {}, signal, true));
         signal.throwIfAborted();
-        if (connectionRevisions.get(connectionId) !== revision) throw new Error('连接配置已变更，请重新连接。');
-        sessions.set(sessionId, { service, connection, readOnly });
-        return { id: sessionId, readOnly };
-      } catch (error) {
-        await service.close().catch(() => undefined);
-        throw error;
+        await prepareSession(connection, revision, signal);
+        return names;
+      } finally {
+        await service.close();
       }
     });
+  });
+  on('open', async (context, rawId, key, rawDatabase, rawSchema) => {
+    const schema = databaseName.optional().parse(rawSchema);
+    if (rawDatabase !== undefined) {
+      return databaseRequest(context, rawId, rawDatabase, key, 20_000,
+        (target, revision, signal) => openWorkspace(target, revision, signal, schema));
+    }
+    if (schema !== undefined) throw new Error('请先选择 PostgreSQL 数据库。');
+    const connectionId = id.parse(rawId);
+    const revision = connectionRevisions.get(connectionId);
+    const connection = await vault.get(connectionId);
+    context.sensitive.push(connection);
+    if (connection.tool === 'postgres') {
+      if (connectionRevisions.get(connectionId) !== revision) throw new Error('连接已关闭，请重新连接。');
+      return runDatabaseRequest(connectionId, connection.database, key, 20_000,
+        signal => openWorkspace(connection, revision, signal));
+    }
+    return runRequest(key, kafkaRequestBudgetMs(connection, 20_000),
+      signal => openWorkspace(connection, revision, signal));
   });
   on('run', (context, sessionId, action, input, key) => {
     const session = findSession(sessionId);
     context.sensitive.push(session.connection);
     const operation = z.string().regex(/^[a-zA-Z][a-zA-Z0-9-]{0,30}$/).parse(action);
+    const params = payload.parse(input);
+    if (operation === 'script' && session.connection.tool === 'postgres') {
+      // A script may set a different statement_timeout for each batch. Do not time out the whole transaction.
+      return runRequest(key, null, async (signal) => {
+        if (params.destinationId === undefined) return session.service.run(operation, params, signal, session.readOnly);
+        const token = id.parse(params.destinationId);
+        const destination = exportDestinations.get(token);
+        if (!destination || destination.sessionId !== sessionId) throw new Error('请重新选择保存位置。');
+        if (activeExportPaths.has(destination.path)) throw new Error('该文件正在导出，请选择其他保存位置。');
+        exportDestinations.delete(token);
+        activeExportPaths.add(destination.path);
+        try {
+          return await session.service.run(operation, params, signal, session.readOnly, destination.path);
+        } finally {
+          activeExportPaths.delete(destination.path);
+        }
+      }, sessionId, true);
+    }
     return runRequest(
       key,
       kafkaRequestBudgetMs(session.connection, 120_000),
-      (signal) => session.service.run(operation, payload.parse(input), signal, session.readOnly),
+      (signal) => session.service.run(operation, params, signal, session.readOnly),
       sessionId,
     );
   });
@@ -393,12 +580,21 @@ async function createWindow() {
   window = next;
   next.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   next.webContents.on('will-navigate', (event) => event.preventDefault());
+  next.webContents.on('will-prevent-unload', event => {
+    const choice = dialog.showMessageBoxSync(next, {
+      type: 'warning', title: '确认离开工作区', buttons: ['取消', '仍然离开'], defaultId: 0, cancelId: 0,
+      message: '工作区有未保存的修改、未提交的事务或正在进行的操作。',
+      detail: '关闭或重新加载窗口可能丢失草稿、中断导入导出或表操作。请先确认操作结果。',
+    });
+    // Electron only overrides the renderer’s unload veto when this event is prevented.
+    if (choice === 1) event.preventDefault();
+  });
   next.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   next.once('ready-to-show', () => next.show());
   next.once('closed', () => {
     if (window === next) window = undefined;
     for (const { controller } of requests.values()) controller.abort(new Error('窗口已关闭。'));
-    void Promise.allSettled([...sessions.keys()].map(closeSession));
+    void Promise.allSettled([...sessions.keys()].map(sessionId => closeSession(sessionId)));
   });
   await next.loadFile(join(__dirname, '../../renderer/index.html'));
 }

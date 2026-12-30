@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { ArrowDownUp, FileCode2, FolderTree, PanelRight, PencilRuler, Plus, RefreshCw, Search, Table2 } from 'lucide-react';
-import { bridge, Button, Confirm, IconButton, Notice, runAction, Skeleton, toast, useRequest } from './ui';
+import { ArrowDownUp, Copy, FileCode2, FolderTree, PanelRight, PencilRuler, Plus, RefreshCw, Search, Table2 } from 'lucide-react';
+import { bridge, Button, Confirm, IconButton, Notice, runAction, Skeleton, toast, useRequest, copyText } from './ui';
+import { queryDraftScope } from './layout-store';
 import { TableData } from './postgres/TableData';
 import { QueryEditor } from './postgres/QueryEditor';
 import { ObjectDetails } from './postgres/ObjectDetails';
@@ -8,7 +9,7 @@ import { NodeIcon, TreeInspectionPanel, type SidebarInspection } from './postgre
 import { TableDesigner } from './postgres/TableDesigner';
 import { CsvTransfer } from './postgres/CsvTransfer';
 import { canBrowse, emptyCriteria, kinds, type Criteria, type DbObject } from './postgres/types';
-import { tableEntries, useTableMenu, type TableCommand } from './postgres/TableMenu';
+import { copyTableName, tableEntries, tableNameShortcut, useTableMenu, type TableCommand } from './postgres/TableMenu';
 import type { WorkspaceCommand } from './PostgresTree';
 import { TableOperation, type TableOperationName } from './postgres/TableOperation';
 import './postgres/postgres.css';
@@ -17,12 +18,15 @@ type View = 'objects' | 'query' | 'data' | 'design' | 'transfer' | 'operation';
 type Schema = { name: string; owner: string };
 
 export interface WorkspaceRuntimeInfo {
+  tabId?: string;
   database?: string;
   schema?: string;
   transaction?: boolean;
   lastDurationMs?: number;
   lastRows?: number;
 }
+
+export type TableRequest = { action: 'data' | 'ddl' | 'rename' | 'drop' };
 
 type Props = {
   tabId: string;
@@ -35,14 +39,19 @@ type Props = {
   initialCommand?: WorkspaceCommand;
   connectionName?: string;
   onOpenCatalogObject?: (object?: DbObject, command?: TableCommand, schema?: string) => void;
-  onDirtyChange?: (dirty: boolean) => void;
+  onDirtyChange?: (dirty: boolean, queryDatabase?: string, queryLost?: boolean) => void;
+  baseDisconnected?: boolean;
+  baseLost?: boolean;
+  beginTableChange: (table?: DbObject, target?: DbObject) => (() => void) | undefined;
+  onTableChanged: (previous: DbObject | undefined, next: DbObject | undefined, duplicate: boolean) => void;
+  queryRevision?: number;
   onStatusChange?: (info: WorkspaceRuntimeInfo) => void;
   inspectorVisible: boolean;
   initialInspectorWidth?: number;
   onInspectorWidthChange?: (width: number) => void;
   revealInspector: () => void;
   active: boolean;
-  ddlRequest?: number;
+  tableRequest?: TableRequest;
   connectionTools?: ReactNode;
   visibleDatabases?: string[];
   sidebarInspection?: SidebarInspection;
@@ -61,13 +70,18 @@ export function PostgresWorkspace({
   initialObject,
   initialCommand,
   onDirtyChange,
+  baseDisconnected,
+  baseLost,
+  beginTableChange,
+  onTableChanged,
+  queryRevision,
   onStatusChange,
   inspectorVisible,
   initialInspectorWidth = 294,
   onInspectorWidthChange,
   revealInspector,
   active,
-  ddlRequest,
+  tableRequest,
   connectionTools,
   visibleDatabases,
   connectionName,
@@ -79,7 +93,6 @@ export function PostgresWorkspace({
   const tableCatalog = initialCommand === 'browseTables';
   const request = useRequest();
   const menu = useTableMenu();
-  const clipboard = useRequest();
   const [schemas, setSchemas] = useState<Schema[]>([]);
   const [schema, setSchema] = useState(initialSchema ?? '');
   const [kind, setKind] = useState<DbObject['kind'] | ''>(tableCatalog ? 'table' : '');
@@ -92,8 +105,9 @@ export function PostgresWorkspace({
   const split = useRef<HTMLDivElement>(null);
   const resizeStart = useRef<{ x: number; width: number } | null>(null);
   const [filter, setFilter] = useState('');
-  const [view, setView] = useState<View>(() => {
+  const [selectedView, setView] = useState<View>(() => {
     if (tableCatalog) return 'objects';
+    if (tableRequest?.action === 'rename' || tableRequest?.action === 'drop') return 'operation';
     if (initialCommand === 'create' || initialCommand === 'design') return 'design';
     if (initialCommand === 'ddl') return initialObject && canBrowse(initialObject) ? 'data' : 'objects';
     if (initialCommand === 'copyName' || initialCommand === 'copyDdl') return 'objects';
@@ -103,6 +117,7 @@ export function PostgresWorkspace({
   });
   const [create, setCreate] = useState(initialCommand === 'create');
   const [operation, setOperation] = useState<TableOperationName>();
+  const view = baseDisconnected ? 'query' : selectedView;
   const [transferMode, setTransferMode] = useState<'import' | 'export'>(initialCommand === 'import' ? 'import' : 'export');
   const [pickTransfer, setPickTransfer] = useState<'import' | 'export'>();
   const [ddlFirst, setDdlFirst] = useState(initialCommand === 'ddl');
@@ -116,33 +131,55 @@ export function PostgresWorkspace({
   const [designDirty, setDesignDirty] = useState(false);
   const [queryBusy, setQueryBusy] = useState(false);
   const [queryDirty, setQueryDirty] = useState(false);
+  const [queryDatabase, setQueryDatabase] = useState<string>();
+  const [queryLost, setQueryLost] = useState(false);
   const [dataBusy, setDataBusy] = useState(false);
-  const activeOperation = queryBusy || dataBusy;
+  const [tableBusy, setTableBusy] = useState(false);
+  const [transferDirty, setTransferDirty] = useState(false);
+  const [operationDirty, setOperationDirty] = useState(false);
+  const [dataRevision, setDataRevision] = useState(0);
+  const [dataStale, setDataStale] = useState(false);
+  const handledRequest = useRef<TableRequest | undefined>(undefined);
+  const activeOperation = queryBusy || dataBusy || tableBusy;
+  const disconnected = !!baseLost && !baseDisconnected;
   const [pendingNavigation, setPendingNavigation] = useState<(() => void)>();
   const [transaction, setTransaction] = useState(false);
   const [newQuerySignal, setNewQuerySignal] = useState(0);
   const [lastQueryMetrics, setLastQueryMetrics] = useState<{ durationMs?: number; rows?: number }>({});
   const dirtyCallback = useRef(onDirtyChange);
   useEffect(() => { dirtyCallback.current = onDirtyChange; }, [onDirtyChange]);
-  useEffect(() => { dirtyCallback.current?.(dirty || designDirty || queryDirty || transaction); }, [dirty, designDirty, queryDirty, transaction]);
+  useEffect(() => {
+    dirtyCallback.current?.(dirty || designDirty || transferDirty || operationDirty || queryDirty || transaction || activeOperation,
+      queryDatabase, view === 'query' && queryLost);
+  }, [dirty, designDirty, transferDirty, operationDirty, queryDirty, transaction, activeOperation, queryDatabase, queryLost, view]);
+  useEffect(() => { if (queryRevision) setTransaction(false); }, [queryRevision]);
   useEffect(() => () => { dirtyCallback.current?.(false); }, []);
 
   useEffect(() => {
     if (!active) return;
     onStatusChange?.({
-      database: catalogDatabase,
+      tabId,
+      database: view === 'query' && queryDatabase ? queryDatabase : catalogDatabase,
       schema: selected?.schema || schema || undefined,
       transaction,
       lastDurationMs: lastQueryMetrics.durationMs,
       lastRows: lastQueryMetrics.rows,
     });
-  }, [active, catalogDatabase, selected?.schema, schema, transaction, lastQueryMetrics]);
+  }, [active, catalogDatabase, queryDatabase, view, selected?.schema, schema, transaction, lastQueryMetrics]);
 
   useEffect(() => {
-    if (!active || tableCatalog) return;
+    if (!active || tableCatalog || disconnected) return;
     function onNewQuery(event: Event) {
       const detail = (event as CustomEvent<{ tabId?: string }>).detail;
       if (detail?.tabId && detail.tabId !== tabId) return;
+      if (activeOperation) {
+        toast.info('请等待当前操作完成后再新建查询。');
+        return;
+      }
+      if (baseDisconnected) {
+        setNewQuerySignal(value => value + 1);
+        return;
+      }
       navigate(() => {
         setView('query');
         setNewQuerySignal(value => value + 1);
@@ -150,14 +187,15 @@ export function PostgresWorkspace({
     }
     window.addEventListener('devtools:new-query', onNewQuery);
     return () => window.removeEventListener('devtools:new-query', onNewQuery);
-  }, [active, tableCatalog, tabId, designDirty, dirty, selectionKeyOrEmpty(selected)]);
+  }, [active, tableCatalog, tabId, designDirty, transferDirty, operationDirty, dirty, activeOperation, baseDisconnected, disconnected, selectionKeyOrEmpty(selected)]);
 
   const needle = filter.trim().toLowerCase();
   const matches = objects.filter(item => [`${item.schema}.${item.name}`, item.comment ?? '']
     .some(value => value.toLowerCase().includes(needle)));
   const selectionKey = selected && objectKey(selected);
   const inspectionKey = inspected && objectKey(inspected);
-  const showInspector = inspectorVisible && (!!sidebarInspection || !!inspected);
+  const catalogTable = inspected?.kind === 'table' && matches.some(item => objectKey(item) === inspectionKey) ? inspected : undefined;
+  const showInspector = !disconnected && !baseDisconnected && inspectorVisible && (!!sidebarInspection || !!inspected);
 
   function resizeInspector(width: number) {
     const maximum = Math.max(200, Math.min(510, (split.current?.clientWidth ?? 720) - 300));
@@ -182,27 +220,48 @@ export function PostgresWorkspace({
   }
 
   useEffect(() => {
-    if (view !== 'objects' || request.pending || (tableCatalog && !active)) return;
-    const key = JSON.stringify([schema, kind, revision, catalogRevision]);
+    if (disconnected || view !== 'objects' || request.pending || !active) return;
+    const key = JSON.stringify([sessionId, schema, kind, revision, catalogRevision]);
     if (catalogKey.current === key) return;
     catalogKey.current = key;
     load();
-  }, [view, schema, kind, revision, catalogRevision, request.pending, tableCatalog, active]);
+  }, [view, schema, kind, revision, catalogRevision, request.pending, active, sessionId, disconnected]);
 
   useEffect(() => {
-    if (!tableCatalog) return;
     function changed(event: Event) {
       const scope = (event as CustomEvent).detail;
-      if (scope?.connectionId === connectionId && scope?.database === database) setCatalogRevision(value => value + 1);
+      if (!scope || scope.connectionId !== connectionId || scope.database !== database) return;
+      setCatalogRevision(value => value + 1);
+      if (scope.source !== tabId && scope.table && selected?.kind === 'table' &&
+          scope.schema === selected.schema && scope.table === selected.name) setDataStale(true);
     }
     window.addEventListener('postgres-table-changed', changed);
     return () => window.removeEventListener('postgres-table-changed', changed);
-  }, [tableCatalog, connectionId, database]);
+  }, [connectionId, database, tabId, selected]);
 
   useEffect(() => {
-    if (initialCommand === 'browseTables') return;
+    if (!dataStale || dirty || dataBusy) return;
+    setDataStale(false);
+    setDataRevision(value => value + 1);
+  }, [dataStale, dirty, dataBusy]);
+
+  const discardBase = baseDisconnected && !baseLost;
+  useEffect(() => {
+    if (!discardBase) return;
+    setDirty(false);
+    setPendingNavigation(undefined);
+    setPickTransfer(undefined);
+    setOperation(undefined);
+    setCreate(false);
+    setView(selected && canBrowse(selected) ? 'data' : 'objects');
+  }, [discardBase]);
+
+  useEffect(() => {
+    if (initialCommand === 'browseTables' || tableRequest) return;
     if (initialCommand) { selectCommand(initialCommand, initialObject); return; }
     if (!initialObject) {
+      setSelected(undefined);
+      setInspected(undefined);
       if (initialSchema) {
         setSchema(initialSchema); setView('objects');
       }
@@ -211,7 +270,16 @@ export function PostgresWorkspace({
     navigate(() => openObject(initialObject), objectKey(initialObject));
   }, [initialObject?.schema, initialObject?.name, initialObject?.kind, initialObject?.identity, initialSchema, initialCommand]);
 
-  useEffect(() => { if (ddlRequest && initialObject) inspectDdl(initialObject); }, [ddlRequest]);
+  useEffect(() => {
+    if (!tableRequest || handledRequest.current === tableRequest || !initialObject || baseDisconnected || disconnected) return;
+    handledRequest.current = tableRequest;
+    if (activeOperation) {
+      toast.info('请等待当前操作完成后再切换。');
+      return;
+    }
+    if (tableRequest.action === 'ddl') inspectDdl(initialObject);
+    else selectCommand(tableRequest.action, initialObject);
+  }, [tableRequest, baseDisconnected, disconnected]);
 
   function chooseObject(object: DbObject, next: View) {
     setSelected(object);
@@ -227,14 +295,14 @@ export function PostgresWorkspace({
   }
 
   function navigate(change: () => void, nextObject?: string) {
-    if (designDirty || (dirty && nextObject !== undefined && nextObject !== selectionKey)) {
+    if (designDirty || transferDirty || operationDirty || (dirty && nextObject !== undefined && nextObject !== selectionKey)) {
       setPendingNavigation(() => change);
     } else change();
   }
 
-  function catalogChanged(changedSchema: string) {
+  function catalogChanged(changedSchema: string, table?: string) {
     setRevision(current => current + 1);
-    window.dispatchEvent(new CustomEvent('postgres-table-changed', { detail: { connectionId, database, schema: changedSchema } }));
+    window.dispatchEvent(new CustomEvent('postgres-table-changed', { detail: { connectionId, database, schema: changedSchema, table, source: tabId } }));
   }
 
   function inspectDdl(item: DbObject) {
@@ -246,30 +314,34 @@ export function PostgresWorkspace({
   }
 
   function openCatalogItem(item: DbObject) {
-    if (pickTransfer) selectCommand(pickTransfer, item);
-    else if (tableCatalog && onOpenCatalogObject) onOpenCatalogObject(item);
-    else navigate(() => openObject(item), objectKey(item));
+    if (onOpenCatalogObject && (canBrowse(item) || pickTransfer)) {
+      onOpenCatalogObject(item, pickTransfer);
+    } else navigate(() => openObject(item), objectKey(item));
   }
 
   function selectCommand(command: TableCommand, item?: DbObject) {
     if (activeOperation) return;
-    if ((command === 'copyName' || command === 'copyDdl') && item) {
-      void clipboard.execute(async id => {
-        const quote = (name: string) => '"' + name.replaceAll('"', '""') + '"';
-        const text = command === 'copyName' ? [item.schema, item.name].map(quote).join('.')
-          : (connectionId && database
-            ? await bridge().postgresCatalog(connectionId, database, 'details', { ...item }, id) as { sql: string }
-            : await runAction<{ sql: string }>(sessionId, 'ddl', { ...item }, id)).sql;
-        await bridge().writeClipboard(text);
-      }, () => toast.success(command === 'copyName' ? '已复制限定表名' : '已复制 DDL'));
+    if (operationDirty && view === 'operation' && operation === command && item && objectKey(item) === selectionKey) return;
+    if (dirty && (command === 'rename' || command === 'drop' || command === 'delete' || command === 'truncate' || command === 'duplicate')) {
+      toast.error('当前表有未提交的数据，请先提交或丢弃草稿。');
+      return;
+    }
+    if (command === 'copyName') {
+      if (item) copyTableName(item);
+      return;
+    }
+    if (command === 'copyDdl') {
+      if (!item) return;
+      copyText(async id => {
+        const details = connectionId && database
+          ? await bridge().postgresCatalog(connectionId, database, 'details', { ...item }, id) as { sql: string }
+          : await runAction<{ sql: string }>(sessionId, 'ddl', { ...item }, id);
+        return details.sql;
+      }, '已复制 DDL');
       return;
     }
     if (command === 'ddl') {
       if (item) inspectDdl(item);
-      return;
-    }
-    if (tableCatalog && onOpenCatalogObject) {
-      onOpenCatalogObject(item, command, schema || undefined);
       return;
     }
     const change = () => {
@@ -285,15 +357,28 @@ export function PostgresWorkspace({
         setCreate(false);
         if (command === 'design') chooseObject(item, 'design');
         else if (command === 'data') chooseObject(item, 'data');
-        else if (command !== 'copyName' && command !== 'copyDdl') { setOperation(command); chooseObject(item, 'operation'); }
+        else { setOperation(command); chooseObject(item, 'operation'); }
       }
     };
     navigate(change, item ? objectKey(item) : '');
   }
 
+  function catalogCommand(command: TableCommand, item?: DbObject) {
+    if (activeOperation) return;
+    if (onOpenCatalogObject && command !== 'copyName' && command !== 'copyDdl' && command !== 'ddl') {
+      onOpenCatalogObject(item, command, schema || undefined);
+    } else selectCommand(command, item);
+  }
+
   function applied(schema: string, name: string) {
-    catalogChanged(schema);
-    openObject({ schema, name, kind: 'table', identity: '' });
+    const table: DbObject = { schema, name, kind: 'table', identity: '' };
+    setDesignDirty(false);
+    if (create) {
+      setCreate(false);
+      onTableChanged(undefined, table, false);
+    }
+    catalogChanged(schema, name);
+    openObject(table);
     revealInspector();
   }
 
@@ -305,10 +390,10 @@ export function PostgresWorkspace({
   }
 
   return (
-    <div className="pg-workspace" ref={split} style={{ '--pg-inspector-width': `${inspectorWidth}px` } as CSSProperties}>
+    <div className="pg-workspace" hidden={disconnected} ref={split} style={{ '--pg-inspector-width': `${inspectorWidth}px` } as CSSProperties}>
       <div className="pg-main">
         <div className="pg-viewbar toolbar">
-          <nav className="command-group pg-segmented" aria-label="PostgreSQL 工作区">
+          {!baseDisconnected && <nav className="command-group pg-segmented" aria-label="PostgreSQL 工作区">
             {!tableCatalog && (
               <Button
                 kind="ghost"
@@ -360,8 +445,9 @@ export function PostgresWorkspace({
                 <ArrowDownUp size={14} />导入／导出
               </Button>
             )}
-          </nav>
-          {(selected || inspected) && (
+          </nav>}
+          {baseDisconnected && <span className="pg-muted">{database} 已断开 · 保留 {queryDatabase} 的查询连接</span>}
+          {!baseDisconnected && (selected || inspected) && (
             <div className="command-group">
               <Button
                 kind="ghost"
@@ -382,9 +468,13 @@ export function PostgresWorkspace({
           {connectionTools}
         </div>
 
-        {(request.error || clipboard.error) && <Notice kind="error">{request.error || clipboard.error}</Notice>}
+        {request.error && <Notice kind="error">{request.error}</Notice>}
 
         <QueryEditor
+          key={queryRevision}
+          draftScope={queryDraftScope(initialSchema, initialObject, initialCommand)}
+          baseDisconnected={baseDisconnected}
+          baseLost={baseLost}
           sessionId={sessionId}
           database={catalogDatabase}
           connectionId={connectionId}
@@ -394,11 +484,11 @@ export function PostgresWorkspace({
           readOnly={readOnly}
           transaction={transaction}
           setTransaction={setTransaction}
-          visible={view === 'query'}
+          visible={!disconnected && view === 'query'}
           newQuerySignal={newQuerySignal}
           onMetricsChange={setLastQueryMetrics}
           onBusyChange={setQueryBusy}
-          onDirtyChange={setQueryDirty}
+          onDirtyChange={(dirty, target, lost) => { setQueryDirty(dirty); setQueryDatabase(target); setQueryLost(!!lost); }}
         />
 
         {view === 'objects' && (
@@ -429,8 +519,9 @@ export function PostgresWorkspace({
                   {Object.entries(kinds).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
                 </select>
               )}
+              <IconButton icon={Copy} label="复制表名" disabled={!catalogTable} onClick={() => catalogTable && copyTableName(catalogTable)} />
               <IconButton icon={RefreshCw} label="刷新对象列表" disabled={request.pending} onClick={() => load()} />
-              <Button kind="primary" size="sm" disabled={readOnly} onClick={() => selectCommand('create')}>
+              <Button kind="primary" size="sm" disabled={readOnly || activeOperation} onClick={() => catalogCommand('create')}>
                 <Plus size={13} />新建表
               </Button>
               <span className="spacer" />
@@ -476,10 +567,17 @@ export function PostgresWorkspace({
                         <tr
                           key={objectKey(item)}
                           className={inspectionKey === objectKey(item) ? 'pg-catalog-selected' : undefined}
-                          onClick={() => { setInspected(item); setDdlFirst(false); clearSidebarInspection(); }}
+                          tabIndex={item.kind === 'table' ? -1 : undefined}
+                          onKeyDown={item.kind === 'table' ? event => tableNameShortcut(event, item) : undefined}
+                          onClick={event => {
+                            if (item.kind === 'table' && !event.currentTarget.contains(document.activeElement)) {
+                              event.currentTarget.focus({ preventScroll: true });
+                            }
+                            setInspected(item); setDdlFirst(false); clearSidebarInspection();
+                          }}
                           onContextMenu={item.kind === 'table' && !activeOperation
-                            ? event => menu.show(event, tableEntries(true, readOnly,
-                              command => selectCommand(command, command === 'create' ? undefined : item), () => load()))
+                            ? event => menu.show(event, tableEntries(item, readOnly,
+                              command => catalogCommand(command, command === 'create' ? undefined : item), () => load()))
                             : undefined}
                           onDoubleClick={() => { if (!activeOperation) openCatalogItem(item); }}
                         >
@@ -520,15 +618,15 @@ export function PostgresWorkspace({
           </section>
         )}
 
-        {selected && canBrowse(selected) && (
+        {!discardBase && selected && canBrowse(selected) && (
           <div className="pg-tab-panel" hidden={view !== 'data'}>
             <TableData
-              key={`${selectionKey}-${revision}`}
+              key={`${selectionKey}-${revision}-${dataRevision}`}
               sessionId={sessionId}
               object={selected}
               readOnly={readOnly}
               onDirty={setDirty}
-              visible={view === 'data'}
+              visible={!disconnected && view === 'data'}
               onBusyChange={setDataBusy}
               openTransfer={(criteria, columns) => {
                 setCriteria(criteria); setExportVisibleColumns(columns); setTransferMode('export'); setView('transfer');
@@ -537,48 +635,71 @@ export function PostgresWorkspace({
           </div>
         )}
 
-        {view === 'design' && (
-          <TableDesigner
-            key={create ? `create-${schema || 'public'}` : `alter-${selectionKey}-${revision}`}
-            sessionId={sessionId}
-            connectionId={connectionId}
-            database={catalogDatabase}
-            schemas={schemas.map(item => item.name)}
-            object={create ? undefined : selected}
-            initialSchema={schema || undefined}
-            readOnly={readOnly}
-            onApplied={applied}
-            onDirtyChange={setDesignDirty}
-          />
+        {!discardBase && selectedView === 'design' && (
+          <div className="pg-tab-panel" hidden={baseDisconnected}>
+            <TableDesigner
+              key={create ? `create-${schema || 'public'}` : `alter-${selectionKey}-${revision}`}
+              sessionId={sessionId}
+              connectionId={connectionId}
+              database={catalogDatabase}
+              schemas={schemas.map(item => item.name)}
+              object={create ? undefined : selected}
+              initialSchema={schema || undefined}
+              readOnly={readOnly}
+              onBusyChange={setTableBusy}
+              beforeApply={table => create ? beginTableChange(undefined, table) : beginTableChange(table)}
+              onApplied={applied}
+              onDirtyChange={setDesignDirty}
+            />
+          </div>
         )}
 
-        {view === 'transfer' && selected && (
-          <CsvTransfer
-            key={`${selectionKey}-${transferMode}`}
-            initialMode={transferMode}
-            sessionId={sessionId}
-            object={selected}
-            criteria={criteria}
-            visibleColumns={exportVisibleColumns}
-            readOnly={readOnly || selected.kind !== 'table'}
-            onImported={() => setRevision((current) => current + 1)}
-          />
+        {!discardBase && selectedView === 'transfer' && selected && (
+          <div className="pg-tab-panel" hidden={baseDisconnected}>
+            <CsvTransfer
+              key={`${selectionKey}-${transferMode}`}
+              initialMode={transferMode}
+              sessionId={sessionId}
+              object={selected}
+              criteria={criteria}
+              visibleColumns={exportVisibleColumns}
+              readOnly={readOnly || selected.kind !== 'table'}
+              onBusyChange={setTableBusy}
+              onDraftChange={setTransferDirty}
+              onImported={() => catalogChanged(selected.schema, selected.name)}
+            />
+          </div>
         )}
 
-        {view === 'operation' && operation && selected && (
-          <TableOperation
-            key={`${selectionKey}-${operation}`}
-            database={catalogDatabase}
-            sessionId={sessionId}
-            object={selected}
-            operation={operation}
-            disabled={readOnly || transaction}
-            onDone={next => {
-              catalogChanged(selected.schema);
-              if (next) openObject(next);
-              else { setSelected(undefined); setInspected(undefined); setView('objects'); }
-            }}
-          />
+        {!discardBase && selectedView === 'operation' && operation && selected && (
+          <div className="pg-tab-panel" hidden={baseDisconnected}>
+            <TableOperation
+              key={`${selectionKey}-${operation}`}
+              database={catalogDatabase}
+              sessionId={sessionId}
+              object={selected}
+              operation={operation}
+              disabled={readOnly || transaction}
+              onBusyChange={setTableBusy}
+              onDraftChange={setOperationDirty}
+              beforeExecute={target => {
+                if (operation === 'drop' && queryDirty) {
+                  toast.error('请先保存或关闭当前标签的查询草稿，再删除表。');
+                  return;
+                }
+                return beginTableChange(operation === 'duplicate' ? undefined : selected, target);
+              }}
+              onDone={next => {
+                setOperationDirty(false);
+                catalogChanged(selected.schema, operation === 'delete' || operation === 'truncate' ? selected.name : undefined);
+                if (operation === 'rename' || operation === 'duplicate' || operation === 'drop') {
+                  onTableChanged(selected, next, operation === 'duplicate');
+                }
+                if (next) openObject(next);
+                else { setSelected(undefined); setInspected(undefined); setView('objects'); }
+              }}
+            />
+          </div>
         )}
       </div>
 

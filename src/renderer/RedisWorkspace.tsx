@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Copy, FolderTree, List, Play, Plus, RefreshCw, Search, Square, Trash2 } from 'lucide-react';
-import { bridge, Button, Confirm, Field, IconButton, Notice, json, runAction, toast, useRequest } from './ui';
+import { Button, Confirm, copyText, Field, IconButton, Notice, json, runAction, useRequest } from './ui';
 
 type RedisType = 'string' | 'hash' | 'list' | 'set' | 'zset';
 interface RedisItem { key: string; type: string; ttl: number; value: unknown; editable: boolean; truncated?: boolean }
@@ -310,7 +310,7 @@ export function RedisWorkspace({ sessionId, readOnly }: { sessionId: string; rea
               <div className="redis-cli-prompt">
                 <span>&gt; {entry.input}</span>
                 <span className="pg-muted">{entry.durationMs} ms</span>
-                <IconButton icon={Copy} label="复制结果" onClick={() => void bridge().writeClipboard(json(entry.output)).then(() => toast.success('已复制结果'))} />
+                <IconButton icon={Copy} label="复制结果" onClick={() => copyText(json(entry.output), '已复制结果')} />
               </div>
               <pre className="code-block">{json(entry.output)}</pre>
             </div>

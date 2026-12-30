@@ -1,5 +1,6 @@
-import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { formatShortcut } from './ui';
 import { Check } from 'lucide-react';
 
 export type MenuEntry = {
@@ -12,6 +13,17 @@ export type MenuEntry = {
   checked?: boolean;
   shortcut?: string;
 };
+
+export function copyShortcut(event: KeyboardEvent, entries: MenuEntry[]) {
+  if (event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey) ||
+    event.nativeEvent.isComposing || event.key.toLowerCase() !== 'c') return;
+  const shortcut = formatShortcut(event.shiftKey ? ['mod', 'shift', 'C'] : ['mod', 'C']);
+  const entry = entries.find(item => !item.disabled && item.shortcut === shortcut);
+  if (!entry) return;
+  event.preventDefault();
+  if (!event.repeat) entry.action();
+  return true;
+}
 
 type MenuPosition = { x: number; y: number; anchor: HTMLElement; entries: MenuEntry[]; toggledByAnchor?: boolean };
 
@@ -60,7 +72,7 @@ function Menu({ x, y, anchor, entries, toggledByAnchor, close, label }: MenuPosi
       aria-label={label}
       className="pg-context-menu"
       onKeyDown={event => {
-        if (event.key === 'Escape' || event.key === 'Tab') {
+        if (event.key === 'Escape' || event.key === 'Tab' || copyShortcut(event, entries)) {
           event.preventDefault();
           close();
           anchor.focus();

@@ -1,3 +1,5 @@
+import { runScript } from './pg-script';
+import { withScriptCsv, type ScriptCsvWriter } from './pg-export-file';
 import { runTableCommand } from './pg-table-command';
 import { resolveQueryScope } from './pg-query-scope';
 import { isIP, Socket } from 'node:net';
@@ -96,7 +98,7 @@ async function initializeSession(client: PgClient, signal: AbortSignal, schema?:
   }
 }
 
-interface QueryOutput {
+export interface QueryOutput {
   headers: string[];
   rows: unknown[][];
   command: string;
@@ -117,7 +119,21 @@ function serializeResult(result: QueryResult<unknown[]>, transaction: boolean): 
   };
 }
 
-function streamQuery(client: PgClient, config: QueryConfig, transaction: boolean, limit = maxResultRows): Promise<QueryOutput> {
+function resultBudget() {
+  return { rows: maxResultRows, bytes: maxResultBytes };
+}
+
+function keepRow(budget: ReturnType<typeof resultBudget>, row: unknown[]) {
+  if (budget.rows <= 0 || budget.bytes <= 0) return false;
+  budget.bytes -= Buffer.byteLength(JSON.stringify(row));
+  if (budget.bytes < 0) return false;
+  budget.rows--;
+  return true;
+}
+
+function streamQuery(
+  client: PgClient, config: QueryConfig, transaction: boolean, limit = maxResultRows, budget = resultBudget(),
+): Promise<QueryOutput> {
   return new Promise((resolve, reject) => {
     // The extended protocol accepts one statement. A row listener without a callback
     // also prevents pg's Query from accumulating the full result in memory.
@@ -125,17 +141,11 @@ function streamQuery(client: PgClient, config: QueryConfig, transaction: boolean
     const queryConfig = { ...config, rowMode: 'array' as const, queryMode: 'extended' as const };
     const query = new Query(queryConfig);
     const rows: unknown[][] = [];
-    let bytes = 0;
     let seen = 0;
     let truncated = false;
     query.on('row', (row: unknown[]) => {
       seen++;
-      if (truncated || rows.length >= limit) {
-        truncated = true;
-        return;
-      }
-      bytes += Buffer.byteLength(JSON.stringify(row));
-      if (bytes > maxResultBytes) {
+      if (truncated || rows.length >= limit || !keepRow(budget, row)) {
         truncated = true;
         return;
       }
@@ -147,6 +157,35 @@ function streamQuery(client: PgClient, config: QueryConfig, transaction: boolean
     });
     client.query(query);
   });
+}
+
+// This cursor belongs to the script transaction. A separate export client cannot see its temporary tables.
+async function exportScriptQuery(
+  client: PgClient, text: string, signal: AbortSignal, write: ScriptCsvWriter, budget: ReturnType<typeof resultBudget>,
+): Promise<QueryOutput> {
+  const cursor = 'devtools_script_export';
+  await streamQuery(client, { text: `DECLARE ${cursor} NO SCROLL CURSOR FOR ${text}` }, true);
+  const rows: unknown[][] = [];
+  let rowCount = 0;
+  let headers: string[];
+  while (true) {
+    signal.throwIfAborted();
+    const batch = await client.query<(string | null)[]>({
+      text: `FETCH FORWARD 64 FROM ${cursor}`, rowMode: 'array', types: { getTypeParser: () => (value: string) => value },
+    });
+    await write(batch.rows, batch.fields);
+    rowCount += batch.rows.length;
+    for (const row of batch.rows) {
+      if (!keepRow(budget, row)) break;
+      rows.push(row);
+    }
+    if (batch.rows.length < 64) {
+      headers = batch.fields.map(field => field.name);
+      break;
+    }
+  }
+  await client.query(`CLOSE ${cursor}`);
+  return { headers, rows, rowCount, command: 'SELECT', truncated: rows.length < rowCount, transaction: false };
 }
 
 function leadingKeyword(sql: string) {
@@ -314,7 +353,15 @@ export async function openPostgres(
   let transaction: 'readOnly' | 'writable' | null = null;
   let busy = false;
   let closed = false;
+  const disconnected = new AbortController();
+  function markDisconnected() {
+    closed = true;
+    disconnected.abort();
+  }
+  client.once('error', markDisconnected);
+  client.once('end', markDisconnected);
   let cancellation: Promise<void> | undefined;
+  let finishingScript = false;
 
   async function cancel() {
     if (pid === undefined) {
@@ -332,12 +379,16 @@ export async function openPostgres(
     }
   }
 
+  async function configureTransaction() {
+    if (pid !== undefined) return;
+    await client.query(`SET LOCAL statement_timeout = ${statementTimeoutMs}`);
+    if (schema !== undefined) await setSchema(client, schema, true);
+  }
+
   async function begin(readOnly: boolean) {
     await client.query(readOnly ? 'BEGIN READ ONLY' : 'BEGIN');
-    if (pid !== undefined) return;
     try {
-      await client.query(`SET LOCAL statement_timeout = ${statementTimeoutMs}`);
-      if (schema !== undefined) await setSchema(client, schema, true);
+      await configureTransaction();
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw error;
@@ -366,7 +417,53 @@ export async function openPostgres(
     return withQueryScope(readOnly, signal, () => streamQuery(client, { text: sql }, Boolean(transaction)));
   }
 
-  async function run(action: string, input: Record<string, unknown>, signal: AbortSignal, readOnly: boolean): Promise<unknown> {
+  function script(input: Record<string, unknown>, signal: AbortSignal, readOnly: boolean, destination?: string) {
+    const { sql, lineOffset } = z.object({
+      sql: z.string().min(1).max(1024 * 1024), lineOffset: z.number().int().nonnegative().default(0),
+    }).parse(input);
+    const budget = resultBudget();
+    const execute = (write?: ScriptCsvWriter, seal?: () => Promise<void>) => runScript({
+      sql, lineOffset, transaction, readOnly, exportLast: !!destination,
+    }, {
+      async begin(statement) {
+        if (statement) {
+          await streamQuery(client, { text: statement }, true);
+          if (readOnly) await client.query('SET TRANSACTION READ ONLY');
+        } else {
+          await client.query(readOnly ? 'BEGIN READ ONLY' : 'BEGIN');
+        }
+        await configureTransaction();
+      },
+      async execute(text, exportRows) {
+        if (exportRows && write && seal) {
+          const result = await exportScriptQuery(client, text, signal, write, budget);
+          await seal();
+          return result;
+        }
+        return streamQuery(client, { text }, Boolean(transaction), maxResultRows, budget);
+      },
+      async finish(text) {
+        // Once COMMIT has been sent, await its response even if the user presses Cancel.
+        finishingScript = true;
+        return (await streamQuery(client, { text }, false)).command;
+      },
+      async rollback() {
+        finishingScript = true;
+        await cancellation;
+        if (closed) throw new Error('连接已关闭。');
+        try {
+          await client.query('ROLLBACK');
+        } catch (error) {
+          closed = true;
+          await client.end();
+          throw error;
+        }
+      },
+    }, signal);
+    return destination ? withScriptCsv(destination, signal, execute) : execute();
+  }
+
+  async function run(action: string, input: Record<string, unknown>, signal: AbortSignal, readOnly: boolean, destination?: string): Promise<unknown> {
     switch (action) {
       case 'databases':
         return listDatabases(client);
@@ -424,6 +521,8 @@ export async function openPostgres(
         }).parse(input);
         return objectDdl(client, schema, name, kind, identity);
       }
+      case 'script':
+        return script(input, signal, readOnly, destination);
       case 'query':
       case 'explain': {
         const { sql, analyze, autoSchema } = z.object({
@@ -460,7 +559,7 @@ export async function openPostgres(
           const result = await client.query(operation === 'commit' ? 'COMMIT' : 'ROLLBACK');
           transaction = null;
           if (operation === 'commit' && result.command === 'ROLLBACK') {
-            throw new Error('事务此前已失败，PostgreSQL 已回滚变更。');
+            return { transaction: false, outcome: 'rolledBack' };
           }
         }
         return { transaction: Boolean(transaction) };
@@ -505,6 +604,7 @@ export async function openPostgres(
   }
 
   return {
+    disconnected: disconnected.signal,
     async exportTable(input, signal, write) {
       if (closed) throw new Error('PostgreSQL 连接已断开，请重新连接。');
       const options = exportInput.parse(input);
@@ -536,7 +636,7 @@ export async function openPostgres(
         await stopping;
       }
     },
-    async run(action, input, signal, readOnly) {
+    async run(action, input, signal, readOnly, destination) {
       if (closed) throw new Error('PostgreSQL 连接已断开，请重新连接。');
       if (busy) throw new Error('连接正在执行另一项操作。');
       signal.throwIfAborted();
@@ -547,14 +647,15 @@ export async function openPostgres(
       if (deadline) signal = AbortSignal.any([signal, deadline]);
       busy = true;
       const abort = () => {
-        cancellation ??= cancel().catch(() => undefined);
+        if (!finishingScript) cancellation ??= cancel().catch(() => undefined);
       };
       signal.addEventListener('abort', abort, { once: true });
       try {
-        const result = await run(action, input, signal, readOnly);
-        signal.throwIfAborted();
+        const result = await run(action, input, signal, readOnly, destination);
+        if (!finishingScript) signal.throwIfAborted();
         return result;
       } catch (error) {
+        if (action === 'script') throw error;
         if (deadline?.aborted) throw new Error('查询超时，代理连接已断开。请重新连接并核对写入结果后再重试。');
         signal.throwIfAborted();
         throw error;
@@ -563,6 +664,7 @@ export async function openPostgres(
         // Keep this session busy so a late cancellation cannot hit a later query.
         await cancellation;
         cancellation = undefined;
+        finishingScript = false;
         busy = false;
       }
     },

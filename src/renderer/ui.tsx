@@ -163,6 +163,36 @@ export const toast = {
   info: (text: string, action?: ToastItem['action']) => pushToast('info', text, action),
 };
 
+type ClipboardSource = string | ((requestId: string) => Promise<string>);
+let clipboardVersion = 0;
+
+// A native copy or cut also supersedes a pending DDL lookup.
+if (typeof window !== 'undefined') {
+  const supersede = () => { clipboardVersion++; };
+  window.addEventListener('copy', supersede, true);
+  window.addEventListener('cut', supersede, true);
+}
+
+export async function writeClipboard(source: ClipboardSource) {
+  const version = ++clipboardVersion;
+  try {
+    const text = typeof source === 'string' ? source : await source(crypto.randomUUID());
+    if (version !== clipboardVersion) return false;
+    await bridge().writeClipboard(text);
+    return version === clipboardVersion;
+  } catch (reason) {
+    if (version !== clipboardVersion) return false;
+    throw reason;
+  }
+}
+
+export function copyText(source: ClipboardSource, success: string) {
+  void writeClipboard(source).then(
+    copied => { if (copied) toast.success(success); },
+    reason => toast.error(errorMessage(reason)),
+  );
+}
+
 export function ToastViewport() {
   const [items, setItems] = useState<ToastItem[]>(toastState.items);
 

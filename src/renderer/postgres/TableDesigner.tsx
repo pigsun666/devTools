@@ -16,7 +16,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { bridge, Button, Confirm, IconButton, Notice, runAction, Skeleton, toast, useRequest } from '../ui';
+import { bridge, Button, Confirm, copyText, IconButton, Notice, runAction, Skeleton, toast, useRequest } from '../ui';
 import { ColumnPickerField } from './ColumnPickerPopover';
 import type { ObjectStructure } from './ObjectDetails';
 import { Highlight } from './sql';
@@ -57,6 +57,8 @@ export function TableDesigner({
   object,
   initialSchema,
   readOnly,
+  beforeApply,
+  onBusyChange,
   onApplied,
   onDirtyChange,
 }: {
@@ -67,6 +69,8 @@ export function TableDesigner({
   object?: DbObject;
   initialSchema?: string;
   readOnly: boolean;
+  onBusyChange: (busy: boolean) => void;
+  beforeApply: (table: DbObject) => (() => void) | undefined;
   onApplied: (schema: string, table: string) => void;
   onDirtyChange: (dirty: boolean) => void;
 }) {
@@ -160,6 +164,8 @@ export function TableDesigner({
     ? Boolean(draft.table.trim() || diff.changeCount > 0 || draft.tableComment.trim())
     : diff.changeCount > 0;
 
+  useEffect(() => { onBusyChange(saveRequest.pending); }, [saveRequest.pending, onBusyChange]);
+  useEffect(() => () => onBusyChange(false), [onBusyChange]);
   useEffect(() => { onDirtyChange(isDirty); }, [isDirty]);
   useEffect(() => () => onDirtyChange(false), []);
 
@@ -372,6 +378,8 @@ export function TableDesigner({
 
   function confirmApply() {
     setConfirmSql(undefined);
+    const release = beforeApply({ schema: draft.schema.trim(), name: draft.table.trim(), kind: 'table', identity: '' });
+    if (!release) return;
     void saveRequest.execute(
       id => runAction<{ sql: string }>(sessionId, 'design', {
         schema: draft.schema.trim(),
@@ -384,7 +392,7 @@ export function TableDesigner({
         toast.success(mode === 'create' ? `表「${draft.schema}.${draft.table}」已创建` : `已保存表「${draft.table}」结构变更`);
         onApplied(draft.schema.trim(), draft.table.trim());
       },
-    );
+    ).finally(release);
   }
 
   // Keyboard shortcuts inside TableDesigner
@@ -1109,7 +1117,7 @@ export function TableDesigner({
               <h3>实时 DDL 预览</h3>
               <Button
                 size="sm"
-                onClick={() => void bridge().writeClipboard(diff.previewSql).then(() => toast.success('已复制 DDL'))}
+                onClick={() => copyText(diff.previewSql, '已复制 DDL')}
               >
                 <Copy size={13} />复制 SQL
               </Button>

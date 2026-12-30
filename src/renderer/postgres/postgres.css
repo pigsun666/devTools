@@ -21,7 +21,7 @@
 }
 .pg-inspector-divider::after { content: ""; position: absolute; inset: 0 -4px; z-index: 5; }
 .pg-inspector-divider:hover, .pg-inspector-divider:focus-visible { background: var(--accent); outline: none; }
-.pg-workspace > [hidden] { display: none; }
+.pg-workspace[hidden], .pg-workspace > [hidden] { display: none; }
 
 .pg-inspector .pg-inspector-toolbar { justify-content: space-between; flex-wrap: nowrap; padding: 4px 10px; gap: 4px; min-height: 36px; }
 .pg-inspector-toolbar strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--fs-sm); font-weight: 600; }
@@ -180,6 +180,20 @@
 .pg-sql-number { color: var(--sql-number); }
 .pg-sql-comment { color: var(--sql-comment); }
 .pg-result-heading { flex: none; }
+.pg-result-heading > h2 { flex: none; }
+.pg-result-heading > .controls { justify-content: flex-end; }
+.pg-query .query-results { outline-offset: -2px; }
+.pg-query .query-results .data-table { user-select: text; }
+.pg-query .query-results .data-table :is(th, td):focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--bg-selected);
+}
+.pg-query .query-results[data-selected="all"]:focus .data-table :is(th, td) {
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg-1));
+  color: var(--fg-1);
+  border-bottom-color: var(--accent-border);
+}
 
 .pg-query-library {
   max-height: 180px;

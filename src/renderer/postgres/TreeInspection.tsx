@@ -29,7 +29,7 @@ export function TreeInspectionPanel({ selection, visible, onNavigate }: {
 }) {
   const context = [selection.connectionName, selection.database, selection.schema, selection.parent].filter(Boolean);
   const path = context.join(' / ');
-  if (selection.object) return <ObjectDetails key={selection.key} connectionId={selection.connectionId}
+  if (selection.object) return <ObjectDetails key={JSON.stringify([selection.connectionId, selection.key])} connectionId={selection.connectionId}
     database={selection.database} scopeLabel={path} visible={visible} object={selection.object}
     onNavigate={(schema, name, kind, identity) => {
       if (Object.hasOwn(kinds, kind)) onNavigate(schema, name, kind as DbObject['kind'], identity);

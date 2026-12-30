@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { writeTableCsv } from '../src/main/pg-export-file';
+import { withScriptCsv, writeTableCsv } from '../src/main/pg-export-file';
 
 test('CSV exports retain output options and publish only complete files', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workbench-export-'));
@@ -31,5 +31,42 @@ test('CSV exports retain output options and publish only complete files', async 
     assert.deepEqual(await readdir(dir), ['table.csv']);
   } finally {
     await rm(dir, { force: true, recursive: true });
+  }
+});
+
+test('script CSV publishes all batches only after commit and discards failed exports', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workbench-script-'));
+  const target = join(dir, 'result.csv');
+  const fields = [{ name: '序号', dataTypeID: 23 }, { name: '详情', dataTypeID: 25 }];
+  const { signal } = new AbortController();
+  try {
+    await writeFile(target, 'previous');
+    await assert.rejects(withScriptCsv(target, signal, async (write, seal) => {
+      await write([['1', 'test']], fields);
+      await seal();
+      throw new Error('commit failed');
+    }), /commit failed/);
+    assert.equal(await readFile(target, 'utf8'), 'previous');
+    assert.deepEqual(await readdir(dir), ['result.csv']);
+
+    const count = await withScriptCsv(target, signal, async (write, seal) => {
+      for (let i = 0; i < 101; i++) {
+        await write(Array.from({ length: 100 }, (_, j) => [String(i * 100 + j), '值']), fields);
+      }
+      await seal();
+      assert.equal(await readFile(target, 'utf8'), 'previous');
+      return 10100;
+    });
+    const lines = (await readFile(target, 'utf8')).trimEnd().split('\r\n');
+    assert.equal(lines.length, count + 1);
+    assert.equal(lines[0], '\ufeff"序号","详情"');
+    assert.equal(lines.at(-1), '"10099","值"');
+    await withScriptCsv(target, signal, async (write, seal) => {
+      await write([], fields);
+      await seal();
+    });
+    assert.equal(await readFile(target, 'utf8'), '\ufeff"序号","详情"\r\n');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

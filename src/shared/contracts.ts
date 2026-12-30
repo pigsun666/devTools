@@ -82,6 +82,8 @@ export interface TableExportDestination {
   path: string;
 }
 
+export type PostgresSessionInfo = { connectionId: string; database: string };
+
 export interface DesktopBridge {
   platform: NodeJS.Platform;
   setTitleBarTheme(scheme: 'dark' | 'light'): Promise<void>;
@@ -93,6 +95,8 @@ export interface DesktopBridge {
   chooseTableExport(sessionId: string, name: string): Promise<TableExportDestination | null>;
   exportTableCsv(sessionId: string, destinationId: string, input: Record<string, unknown>, options: TableCsvOptions, requestId: string): Promise<number>;
   onTableExportProgress(listener: (requestId: string, rows: number) => void): () => void;
+  onPostgresSessionsChanged(listener: (sessions: PostgresSessionInfo[]) => void): () => void;
+  onPostgresSessionLost(listener: (sessionId: string) => void): () => void;
   importConnections(): Promise<ConnectionSummary[]>;
   exportConnections(): Promise<boolean>;
   postgresCatalog(id: string, database: string, action: 'schemas' | 'objects' | 'details' | 'completion' | 'completionColumns', input: Record<string, unknown>, requestId: string): Promise<unknown>;
@@ -102,6 +106,9 @@ export interface DesktopBridge {
   remove(id: string): Promise<void>;
   test(connection: Connection, requestId: string): Promise<unknown>;
   listPostgresDatabases(id: string, requestId: string): Promise<string[]>;
+  connectPostgresDatabase(id: string, database: string, requestId: string): Promise<{ schemas: { name: string; owner: string }[] }>;
+  disconnectPostgresDatabase(id: string, database: string): Promise<void>;
+  disconnectPostgresConnection(id: string): Promise<void>;
   open(id: string, requestId: string, database?: string, schema?: string): Promise<{ id: string; readOnly: boolean }>;
   run(sessionId: string, action: string, input: Record<string, unknown>, requestId: string): Promise<unknown>;
   cancel(requestId: string): Promise<void>;

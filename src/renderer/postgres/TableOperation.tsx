@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button, Confirm, Field, Notice, runAction, useRequest } from '../ui';
 import type { DbObject } from './types';
 
@@ -7,13 +7,20 @@ const labels: Record<TableOperationName, string> = {
   rename: '重命名表', duplicate: '复制表结构', delete: '清空表', truncate: '截断表', drop: '删除表',
 };
 
-export function TableOperation({ database, sessionId, object, operation, disabled, onDone }: {
+export function TableOperation({ database, sessionId, object, operation, disabled, onBusyChange, onDraftChange, beforeExecute, onDone }: {
   database: string; sessionId: string; object: DbObject; operation: TableOperationName; disabled: boolean;
+  onBusyChange: (busy: boolean) => void;
+  onDraftChange: (dirty: boolean) => void;
+  beforeExecute: (next?: DbObject) => (() => void) | undefined;
   onDone: (object?: DbObject) => void;
 }) {
   const [name, setName] = useState('');
   const [confirm, setConfirm] = useState(false);
   const request = useRequest();
+  useEffect(() => { onBusyChange(request.pending); }, [request.pending, onBusyChange]);
+  useEffect(() => () => onBusyChange(false), [onBusyChange]);
+  useEffect(() => { onDraftChange(!!name); }, [name, onDraftChange]);
+  useEffect(() => () => onDraftChange(false), [onDraftChange]);
   const target = `${database} › ${object.schema} › ${object.name}`;
   const named = operation === 'rename' || operation === 'duplicate';
   const explanation = {
@@ -26,9 +33,13 @@ export function TableOperation({ database, sessionId, object, operation, disable
 
   function execute() {
     setConfirm(false);
+    if (disabled || request.pending) return;
+    const next = operation === 'drop' ? undefined : named ? { ...object, name } : object;
+    const release = beforeExecute(named ? next : undefined);
+    if (!release) return;
     void request.execute(id => runAction(sessionId, 'tableCommand', {
       schema: object.schema, table: object.name, operation, ...(named ? { name } : {}),
-    }, id), () => onDone(operation === 'drop' ? undefined : named ? { ...object, name } : object));
+    }, id), () => onDone(next)).finally(release);
   }
 
   return <div className="scroll pg-detail-scroll">
