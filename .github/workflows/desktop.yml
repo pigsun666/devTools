@@ -65,7 +65,12 @@ jobs:
       - run: npm run check
       - run: node --test tests/desktop-ci.test.mjs tests/tauri-update.test.mjs tests/migration.test.mjs
       - run: npm run build:ui
-      - run: docker compose -f compose.test.yml up -d --wait
+      - name: Start integration services
+        run: |
+          docker compose -f compose.test.yml up -d --wait --wait-timeout 120 || {
+            docker compose -f compose.test.yml logs --tail 60
+            exit 1
+          }
       - run: npm test
         env:
           DEVTOOLS_INTEGRATION: '1'
