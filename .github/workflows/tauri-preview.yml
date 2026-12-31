@@ -66,6 +66,11 @@ jobs:
       - name: Verify target and prepare test installer
         id: package
         run: node scripts/ci/tauri-preview.mjs ${{ matrix.platform }}
+      - name: Install and launch the Windows workbench
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/ci/tauri-windows-smoke.ps1 -SetupPath "${{ steps.package.outputs.path }}"
       - name: Upload installer to this run only
         id: upload
         uses: actions/upload-artifact@v7
@@ -83,3 +88,37 @@ jobs:
         run: |
           test "$EXPECTED" = "$UPLOADED"
           echo "[Download ${{ matrix.platform }}]($LINK) · SHA-256 \`$EXPECTED\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Reproduce a report against existing builds. Each git trailer contains
+  # Windows-<variant>: <artifact id> <SHA256 of the installer>.
+  windows-check:
+    if: contains(github.event.head_commit.message, '[tauri-windows-check]')
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [native, cross]
+    runs-on: windows-2025
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Retrieve and verify the exact installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $spec = (git log -1 --format="%(trailers:key=Windows-${{ matrix.variant }},valueonly)" | Out-String).Trim()
+          if ($spec -notmatch '^([0-9]+) ([0-9a-f]{64})$') { throw 'Missing installer ID or SHA-256' }
+          $artifact = $Matches[1]
+          $expected = $Matches[2]
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$artifact/zip"
+          Invoke-WebRequest $url -Headers @{Authorization = "Bearer $env:GH_TOKEN"} -OutFile setup.exe
+          if ((Get-FileHash setup.exe).Hash -ne $expected) { throw 'Installer SHA-256 mismatch' }
+      - name: Check installation, shortcuts, window and WebView2
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/ci/tauri-windows-smoke.ps1 -SetupPath ./setup.exe
