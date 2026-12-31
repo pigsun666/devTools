@@ -87,7 +87,9 @@ jobs:
         run: |
           $perl = 'C:\Strawberry\perl\bin\perl.exe'
           if (Test-Path $perl) { "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV }
-      - if: runner.os == 'macOS' && runner.arch == 'X64' && env.ARCH == 'x64'
+      # Run the backend suite once on the faster native ARM runner. In the
+      # queue-timeout fallback this same job runs the suite on its Intel host.
+      - if: runner.os == 'macOS' && env.ARCH == 'arm64'
         name: Test the release backend
         run: npm run test:pg
       - if: runner.os == 'macOS' && env.DEVTOOLS_SIGN_RELEASE == '1'

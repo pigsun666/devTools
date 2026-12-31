@@ -68,9 +68,23 @@ try {
   if ($setup.ExitCode -ne 0) { throw "Installer returned $($setup.ExitCode)" }
   if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing installed executable at $exe" }
   if ($Stable) {
-    if ((Get-FileHash $exe).Hash -ne (Get-FileHash "src-tauri/target/release/$binary").Hash) {
-      throw 'Installed executable differs from the verified release binary'
+    $stage = 'verify the installed NSIS payload'
+    # Tauri patches the bundle type and can sign the executable during bundling.
+    # Compare the installed bytes to the final payload, not the Cargo input.
+    $payload = Join-Path $env:RUNNER_TEMP 'verified-nsis-payload'
+    New-Item -ItemType Directory -Path $payload | Out-Null
+    & 7z e -y -r "-o$payload" (Resolve-Path -LiteralPath $SetupPath).Path $binary
+    if ($LASTEXITCODE -ne 0) { throw 'Could not extract the NSIS payload' }
+    if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath (Join-Path $payload $binary)).Hash) {
+      throw 'Installed executable differs from the NSIS payload'
     }
+    $stream = [IO.File]::OpenRead($exe)
+    try {
+      $reader = [IO.BinaryReader]::new($stream)
+      $stream.Position = 0x3c
+      $stream.Position = $reader.ReadUInt32()
+      if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Expected installed AMD64 PE' }
+    } finally { $stream.Dispose() }
     if ($env:DEVTOOLS_SIGN_RELEASE -eq '1') {
       foreach ($file in $SetupPath, $exe) {
         $signature = Get-AuthenticodeSignature -LiteralPath $file
