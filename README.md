@@ -6,7 +6,7 @@
 
 ## 下载与安装
 
-从 v2.0.0 起，桌面端采用 Rust 和 Tauri。**从 Electron 升级请先用迁移助手导出数据，再安装新版。** Electron v0.2.16 及以前的安装说明见[旧版文档](https://github.com/pigsun666/devTools/blob/v0.2.16/README.md)。Actions 测试构件不会触发在线更新。
+从 v1.0.0 起，桌面端采用 Rust 和 Tauri。**从 Electron 升级请先用迁移助手导出数据，再安装新版。** Electron v0.2.16 及以前的安装说明见[旧版文档](https://github.com/pigsun666/devTools/blob/v0.2.16/README.md)。Actions 测试构件不会触发在线更新。
 
 | 电脑 | Tauri 安装包后缀 | 从 Electron 迁移时另选助手 |
 | --- | --- | --- |
