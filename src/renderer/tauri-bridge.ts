@@ -1,9 +1,13 @@
 import type { DesktopBridge, PostgresSessionInfo } from '../shared/contracts';
 import { splitStatements } from '../shared/pg-sql';
 
+type MaintenanceMethod = 'appInfo' | 'checkUpdate' | 'downloadUpdate' | 'installUpdate' | 'uninstallApp';
+export type UpdateCheck = { state: 'current' | 'unpublished' } | { state: 'available'; version: string; notes?: string };
+export type DownloadProgress = { received: number; total: number | null };
+
 type Tauri = {
   core: {
-    invoke<T>(command: string, payload: { method: keyof DesktopBridge; args: unknown[] }): Promise<T>;
+    invoke<T>(command: string, payload: { method: keyof DesktopBridge | MaintenanceMethod; args: unknown[] }): Promise<T>;
   };
   event: {
     listen<T>(name: string, callback: (event: { payload: T }) => void): Promise<() => void>;
@@ -17,6 +21,26 @@ declare global {
 // Electron supplies its own bridge through the preload script. Never replace it.
 const tauri = typeof window !== 'undefined' && !window.desktop ? window.__TAURI__ : undefined;
 export const isTauriWorkbench = !!tauri;
+
+async function invoke<T>(method: MaintenanceMethod, ...args: string[]): Promise<T> {
+  if (!tauri) throw new Error('请在 Tauri 应用中打开。');
+  try {
+    return await tauri.core.invoke<T>('desktop', { method, args });
+  } catch (reason) {
+    throw reason instanceof Error ? reason : new Error(String(reason));
+  }
+}
+
+export const maintenance = {
+  info: () => invoke<{ version: string; arch: string }>('appInfo'),
+  check: () => invoke<UpdateCheck>('checkUpdate'),
+  async download(version: string, progress: (value: DownloadProgress) => void) {
+    const stop = await tauri?.event.listen<DownloadProgress>('updateProgress', event => progress(event.payload));
+    try { await invoke<void>('downloadUpdate', version); } finally { stop?.(); }
+  },
+  install: (version: string) => invoke<void>('installUpdate', version),
+  uninstall: () => invoke<string>('uninstallApp'),
+};
 
 function createBridge(api: Tauri): DesktopBridge {
   async function call<T>(method: keyof DesktopBridge, ...args: unknown[]): Promise<T> {

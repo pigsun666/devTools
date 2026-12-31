@@ -33,6 +33,7 @@ import { PostgresWorkspace, type TableRequest, type WorkspaceRuntimeInfo } from 
 import { TreeInspectionPanel, type SidebarInspection } from './postgres/TreeInspection';
 import { copyShortcut, useContextMenu } from './ContextMenu';
 import { ThemeControl } from './ThemeControl';
+import { AppMaintenance } from './AppMaintenance';
 import { CommandPalette } from './CommandPalette';
 import { tabCloseEntries } from './tab-actions';
 import { RedisWorkspace } from './RedisWorkspace';
@@ -812,6 +813,10 @@ export function App() {
               </button>
             );
           })}
+          {isTauriWorkbench && <AppMaintenance canExit={() =>
+            !dirtyTabs.current.size && !reservations.current.size && !request.pending &&
+            !latestTabs.current.some(tab => tab.type === 'form')
+          } />}
         </nav>
 
         <aside className="connections" aria-label="连接列表" onKeyDown={event => {

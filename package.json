@@ -1,7 +1,7 @@
 {
   "name": "devtools-workbench",
   "productName": "DevTools Workbench",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "description": "A local desktop workbench for PostgreSQL, Redis and Kafka",
   "author": "DevTools Workbench",
   "private": true,
@@ -20,6 +20,8 @@
     "make:win": "npm run package -- --platform=win32 --arch=x64 && node scripts/make-win.mjs",
     "test:desktop": "npm run build && node scripts/desktop-smoke.mjs",
     "build:pg-ui": "vite build --mode prototype --outDir dist/pg-ui",
+    "prepare:tauri-update": "node scripts/ci/tauri-update.mjs",
+    "test:tauri-maintenance": "npm run build:pg-ui && node --test tests/tauri-update.test.mjs && node scripts/ci/tauri-maintenance-smoke.mjs",
     "make:pg": "tauri build",
     "pretest:pg": "npm run build:pg-ui",
     "test:pg": "cargo test --locked --manifest-path src-tauri/Cargo.toml --release"

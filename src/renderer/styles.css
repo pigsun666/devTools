@@ -1237,3 +1237,30 @@ details:not([open]) .group-chevron { transform: rotate(-90deg); }
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Desktop maintenance */
+.maintenance-trigger { margin-top: auto; }
+.maintenance-trigger span {
+  position: absolute; top: 5px; right: 4px; width: 8px; height: 8px;
+  background: var(--accent-text); border-radius: 50%; box-shadow: 0 0 0 2px var(--bg-0);
+}
+.dialog.maintenance { user-select: text; width: min(456px, 90vw); }
+.maintenance header, .maintenance-row, .maintenance-version {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.maintenance h2, .maintenance h3 { margin: 0; }
+.maintenance h3 { font-size: var(--fs-md); font-weight: 600; }
+.maintenance-version { margin: 12px 0 18px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.maintenance-version span, .maintenance label { color: var(--fg-2); font-size: var(--fs-sm); }
+.maintenance label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.maintenance input { accent-color: var(--accent); margin: 0; }
+.maintenance p { margin: 6px 0 14px; overflow-wrap: anywhere; }
+.maintenance p[role="alert"] { color: var(--danger); margin: 14px 0 0; }
+.maintenance progress { width: 100%; accent-color: var(--accent); margin-bottom: 10px; }
+.maintenance-notes {
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-sm); line-height: 1.55;
+  background: var(--bg-3); border-radius: var(--r-md); padding: 10px; max-height: 125px; overflow: auto; margin-bottom: 14px;
+}
+.maintenance .controls { margin-top: 12px; }
+.maintenance section { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
+.maintenance section p { margin-bottom: 0; }

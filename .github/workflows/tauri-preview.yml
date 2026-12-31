@@ -10,6 +10,9 @@ permissions:
 
 jobs:
   preview:
+    permissions:
+      actions: read
+      contents: read
     if: contains(github.event.head_commit.message, '[tauri-preview]') || contains(github.event.head_commit.message, '[tauri-windows-gnu]')
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
@@ -61,21 +64,47 @@ jobs:
           echo 'CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++' >> "$GITHUB_ENV"
       - run: npm ci --no-audit --no-fund
       - run: npm run check
+      - name: Test signing and manifest generation with temporary keys
+        if: runner.os == 'macOS'
+        run: node --test tests/tauri-update.test.mjs
       - name: Build Tauri release binary and bundle
         run: npm run make:pg -- --ci --bundles ${{ matrix.bundle }} ${{ matrix.args }} -- --locked
       - name: Verify target and prepare test installer
         id: package
         run: node scripts/ci/tauri-preview.mjs ${{ matrix.platform }}
-      - name: Install and launch the Windows workbench
+      - name: Install, launch and uninstall the Windows workbench
         if: runner.os == 'Windows'
         shell: pwsh
         timeout-minutes: 5
-        run: ./scripts/ci/tauri-windows-smoke.ps1 -SetupPath "${{ steps.package.outputs.path }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $spec = (git log -1 --format="%(trailers:key=Windows-baseline,valueonly)" | Out-String).Trim()
+          $baseline = $null
+          if ($spec) {
+            if ($spec -notmatch '^([0-9]+) ([0-9a-f]{64})$') { throw 'Invalid baseline installer ID or SHA-256' }
+            $expected = $Matches[2]
+            $baseline = Join-Path $env:RUNNER_TEMP 'baseline-setup.exe'
+            $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($Matches[1])/zip"
+            Invoke-WebRequest $url -Headers @{Authorization = "Bearer $env:GH_TOKEN"} -OutFile $baseline
+            if ((Get-FileHash $baseline).Hash -ne $expected) { throw 'Baseline installer SHA-256 mismatch' }
+          }
+          Remove-Item Env:GH_TOKEN
+          ./scripts/ci/tauri-windows-smoke.ps1 -SetupPath "${{ steps.package.outputs.path }}" -Baseline $baseline
       - name: Upload installer to this run only
         id: upload
         uses: actions/upload-artifact@v7
         with:
           path: ${{ steps.package.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Keep macOS updater archive for offline signing
+        if: runner.os == 'macOS'
+        id: archive
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.archive }}
           archive: false
           if-no-files-found: error
           retention-days: 14
@@ -85,8 +114,15 @@ jobs:
           EXPECTED: ${{ steps.package.outputs.sha256 }}
           UPLOADED: ${{ steps.upload.outputs.artifact-digest }}
           LINK: ${{ steps.upload.outputs.artifact-url }}
+          ARCHIVE: ${{ steps.archive.outputs.artifact-url }}
+          ARCHIVE_DIGEST: ${{ steps.archive.outputs.artifact-digest }}
+          ARCHIVE_EXPECTED: ${{ steps.package.outputs.archive_sha256 }}
         run: |
           test "$EXPECTED" = "$UPLOADED"
+          if [ "$RUNNER_OS" = macOS ]; then
+            test "$ARCHIVE_EXPECTED" = "$ARCHIVE_DIGEST"
+            echo "[Update archive]($ARCHIVE) · SHA-256 \`$ARCHIVE_EXPECTED\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "[Download ${{ matrix.platform }}]($LINK) · SHA-256 \`$EXPECTED\`" >> "$GITHUB_STEP_SUMMARY"
 
   # Reproduce a report against existing builds. Each git trailer contains

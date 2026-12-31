@@ -116,6 +116,10 @@ pub struct Scope {
 }
 
 impl Scope {
+    pub fn in_transaction(&self) -> bool {
+        self.transaction.is_some()
+    }
+
     pub fn new(read_only: bool, schema: Option<&str>) -> Self {
         Self {
             read_only,

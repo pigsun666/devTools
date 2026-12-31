@@ -225,6 +225,25 @@ impl Store {
 }
 
 impl Workspace {
+    pub fn ensure_can_exit(&self) -> Result<()> {
+        let reg = self.registry();
+        if !reg.pending.is_empty() {
+            return Err("有数据库操作正在进行，请稍后重试。".into());
+        }
+        for session in reg.sessions.values() {
+            if let Backend::Postgres { serial, .. } = &session.backend {
+                if serial
+                    .try_lock()
+                    .map_err(|_| "数据库会话正忙，请稍后重试。")?
+                    .in_transaction()
+                {
+                    return Err("请先提交或回滚所有 PostgreSQL 事务。".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
         self.0.lock().expect("workspace lock")
     }
@@ -731,6 +750,15 @@ fn clipboard(_: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn maintenance_does_not_interrupt_pending_requests() {
+        let workspace = Workspace::default();
+        let _cancel = workspace.registry().track("req", "db", None, None).unwrap();
+        assert!(workspace.ensure_can_exit().is_err());
+        workspace.registry().pending.remove("req");
+        workspace.ensure_can_exit().unwrap();
+    }
+
     #[test]
     fn summary_and_disconnect() {
         let mut reg = Registry::default();

@@ -8,6 +8,33 @@ Intel Mac 试用包名为 `DevTools Workbench Tauri`。安装时保留原有的 
 
 从左侧工具栏选择 Redis 或 Kafka，点击「新建连接」，测试、保存后点击「打开连接」。生产环境默认只读，写操作需要先在当前会话启用写入。开启后仍受服务端权限限制。原型不会从正式版读取密码。连接同一个服务器时，请留意两边操作的是同一份远端数据。
 
+## 在线更新和卸载
+
+从 Tauri 测试版 0.2.17 开始，点击左下角齿轮进入「应用设置」。旧 Tauri 包与 Electron 版没有这个入口，需要先手动安装一次带更新器的 Tauri 版。两个应用可以并存。
+
+- 点击「检查更新」，或勾选「启动时检查更新」。启动检查默认关闭，开启后只提示有新版本。测试通道未放置清单时，界面会明确提示。
+- 点击「下载更新」后，客户端会核对签名、平台和版本。更新包只在当前进程内暂存，退出后需重新下载。保存工作、关闭连接编辑页、提交或回滚事务，再点击「安装并重启」。Windows 交给 NSIS，Mac 替换当前应用包。请先把 Mac 应用从磁盘映像拖到「应用程序」。
+- 点击「卸载测试版」。Windows 会退出并打开卸载向导。应用无法启动时，也可以从「设置 → 应用 → 已安装的应用」选择 DevTools Workbench Tauri。要保留本地配置，请勿勾选删除应用数据。
+- Mac 在系统或个人「应用程序」目录安装时，确认后移入废纸篓。自定义位置会在 Finder 中选中，退出后按 ⌘⌫。无法启动时可直接在 Finder 中操作。移入废纸篓保留本地数据。以上操作不会卸载 DevTools Workbench 正式版。
+
+### 准备测试通道
+
+1. 在测试分支同步调整 package.json、package-lock.json、src-tauri/tauri.conf.json、Cargo.toml 和 Cargo.lock 版本，每次更新使用更大的三段版本号。不要复用已分发的版本号。
+2. 用带 `[tauri-preview]` 的提交触发 Actions。可在提交末尾加一行 `Windows-baseline: <旧测试包 artifact ID> <SHA-256>`，在一次性 Windows 主机先安装旧包，再验证 NSIS 覆盖升级、启动、卸载和数据保留。省略时执行全新安装测试。CI 只上传测试产物，不接触更新私钥。
+3. 在签名机检出相同提交，下载同一次构建的 Windows x64 原生安装器和两个 Mac 的 `.app.tar.gz` 到 `out/tauri-preview/`。保留文件名，逐一与 Actions 摘要的 SHA-256 对照。DMG 只用于手动安装。
+4. 本机运行以下命令，最后一个参数为可选的纯文本更新说明文件。输出在 `out/tauri-update/<版本>/`，会拒绝覆盖已有目录。
+
+```sh
+TAURI_SIGNING_PRIVATE_KEY_PATH="$HOME/.tauri/devtools-preview.key" \
+  npm run prepare:tauri-update -- "$(git rev-parse HEAD)" notes.txt
+```
+
+5. 获准对测试用户开放时，使用本仓库单独的 GitHub 预发布标签 `tauri-preview`，不要设为 Latest。先上传三个带版本号的包，最后替换 `latest.json`。签名已嵌入清单。保留旧包以便已有下载完成。清单地址固定为 `https://github.com/pigsun666/devTools/releases/download/tauri-preview/latest.json`。仅上传 Actions 产物不会让客户端收到更新。
+
+私钥需单独备份，不能提交或放入安装包。更新签名与 Windows 代码签名、Apple Developer ID 和公证相互独立。正式渠道应使用独立密钥和地址。切换前仍需处理 Electron 用户数据迁移、正式安装身份和默认发布工作流，保留可回退的旧版。
+
+本地验证可运行 `npm run test:tauri-maintenance`（需要 Chrome）和 `npm run test:pg`。前者模拟桌面接口，后者在 Mac 上用一次性密钥和临时应用目录实际验证更新器的替换与拒绝逻辑。
+
 ## Redis
 
 | 目的 | 操作与边界 |

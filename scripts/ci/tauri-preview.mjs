@@ -69,6 +69,17 @@ if (windows) {
   // Ad hoc signature only, including the ARM64 executable. No Apple credentials.
   run('codesign', '--force', '--sign', '-', '--timestamp=none', bundle);
   run('codesign', '--verify', '--strict', bundle);
+  // Archive the very same signed .app that will be on the disk image.
+  // No updater private key is required or exposed on the build runner.
+  const archive = join(out, name + '.app.tar.gz');
+  execFileSync('/usr/bin/tar', ['-czf', archive, '-C', stage, app], {
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+  });
+  const hash = digest(archive);
+  console.log(hash, archive);
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `archive=${archive}\narchive_sha256=${hash}\n`);
+  }
   symlinkSync('/Applications', join(stage, 'Applications'));
   run('hdiutil', 'create', '-quiet', '-fs', 'HFS+', '-format', 'UDZO',
     '-volname', config.productName, '-srcfolder', stage, installer);

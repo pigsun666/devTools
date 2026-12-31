@@ -7,6 +7,8 @@ mod kafka;
 mod pg;
 mod redis;
 mod service;
+mod uninstall;
+mod updates;
 mod vault;
 mod workspace;
 
@@ -17,17 +19,43 @@ use workspace::Workspace;
 async fn desktop(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, Workspace>,
+    maintenance: tauri::State<'_, updates::Maintenance>,
     method: String,
     args: Vec<Value>,
 ) -> pg::Result<Value> {
     if window.label() != "main" {
         return Err("未知的工作区。".into());
     }
-    state.dispatch(&window, &method, &args).await
+    // Never race a database operation (including a commit or an import) with exit.
+    if matches!(method.as_str(), "installUpdate" | "uninstallApp") {
+        let _exclusive = maintenance
+            .gate
+            .try_write()
+            .map_err(|_| "有操作正在进行，请稍后重试。")?;
+        state.ensure_can_exit()?;
+        return if method == "uninstallApp" {
+            uninstall::start(&window).await
+        } else {
+            maintenance.install(&window, args.first()).await
+        };
+    }
+    let _active = maintenance
+        .gate
+        .try_read()
+        .map_err(|_| "正在安装更新或卸载应用。")?;
+    match method.as_str() {
+        "appInfo" => Ok(updates::info(&window)),
+        "checkUpdate" => maintenance.check(&window).await,
+        "downloadUpdate" => maintenance.download(&window, args.first()).await,
+        _ => state.dispatch(&window, &method, &args).await,
+    }
 }
 
 fn main() {
-    let app = tauri::Builder::default().manage(Workspace::default());
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Maintenance::default())
+        .manage(Workspace::default());
     #[cfg(feature = "bench-hooks")]
     let app = app
         .on_page_load(bench::on_load)

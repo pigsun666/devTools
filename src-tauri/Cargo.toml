@@ -1,6 +1,6 @@
 [package]
 name = "devtools-pg-prototype"
-version = "0.2.16"
+version = "0.2.17"
 edition = "2021"
 publish = false
 
@@ -42,9 +42,18 @@ protox = "0.9"
 prost = "0.14"
 prost-types = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
+minisign-verify = "0.3"
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5"
+winreg = "0.56"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSFileManager", "NSString", "NSURL", "NSError"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 
 [features]
 bench-hooks = []
