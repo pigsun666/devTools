@@ -22,6 +22,16 @@ async function temporary(t) {
   return dir;
 }
 
+test('standalone helper keeps the Electron profile name and Windows publisher metadata', async () => {
+  const manifest = async path => JSON.parse(await readFile(new URL(path, import.meta.url), 'utf8'));
+  const workbench = await manifest('../package.json');
+  const helper = await manifest('../scripts/migration/package.json');
+  assert.equal(helper.productName, workbench.productName);
+  assert.equal(helper.author, workbench.author);
+  assert.ok(helper.author?.trim());
+  assert.notEqual(helper.name, workbench.name);
+});
+
 function unseal(bytes, password) {
   assert.equal(bytes.subarray(0, 15).toString('ascii'), 'DTWB-MIGRATION\x01');
   const key = pbkdf2Sync(password, bytes.subarray(15, 31), 600_000, 32, 'sha256');

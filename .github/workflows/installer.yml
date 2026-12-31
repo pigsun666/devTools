@@ -134,6 +134,9 @@ jobs:
             "WINDOWS_CERTIFICATE_THUMBPRINT=$($cert[0].Thumbprint)" >> $env:GITHUB_ENV
           } finally { Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue }
       - if: runner.os == 'Windows'
+        name: Package the separate migration helper
+        run: npm run make:migration -- x64
+      - if: runner.os == 'Windows'
         name: Build native Windows x64 NSIS installer
         shell: pwsh
         run: |
@@ -165,9 +168,6 @@ jobs:
           fi
           npm run make -- --ci --bundles app "${args[@]}" -- --locked
           npm run make:migration -- "$ARCH"
-      - if: runner.os == 'Windows'
-        name: Package the separate migration helper
-        run: npm run make:migration -- x64
       - name: Verify the installer, updater payload and migration helper
         id: package
         run: node scripts/ci/tauri-preview.mjs ${{ env.PLATFORM }} --stable

@@ -1,6 +1,8 @@
 {
   "name": "devtools-migration",
   "productName": "DevTools Workbench",
+  "author": "DevTools Workbench",
+  "description": "Encrypted data transfer from DevTools Workbench for Electron",
   "private": true,
   "version": "1.0.0",
   "main": "main.cjs"
