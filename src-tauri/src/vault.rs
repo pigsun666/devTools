@@ -15,7 +15,6 @@ use std::{
 };
 use tauri::Manager;
 
-const SERVICE: &str = "dev.devtools.workbench.pgprototype";
 const MAGIC: &[u8] = b"DEVTOOLS-PG\x01";
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -26,6 +25,7 @@ pub struct Store {
 
 pub struct Vault {
     path: PathBuf,
+    service: String,
     _lock: File,
     key: Option<aead::LessSafeKey>,
 }
@@ -44,9 +44,9 @@ fn make_key(bytes: &[u8]) -> Result<aead::LessSafeKey> {
         .map_err(|_| "本地凭据密钥无效。".into())
 }
 
-fn system_key(create: bool) -> Result<aead::LessSafeKey> {
+fn system_key(service: &str, create: bool) -> Result<aead::LessSafeKey> {
     let entry =
-        keyring::Entry::new(SERVICE, "postgres-v1").map_err(|_| "无法访问系统凭据存储。")?;
+        keyring::Entry::new(service, "postgres-v1").map_err(|_| "无法访问系统凭据存储。")?;
     entry_key(&entry, create)
 }
 
@@ -63,7 +63,7 @@ fn entry_key(entry: &keyring::Entry, create: bool) -> Result<aead::LessSafeKey> 
                 .map_err(|_| "无法将加密密钥保存到系统凭据存储。")?;
             key.to_vec()
         }
-        _ => return Err("无法读取原型的系统凭据，请解锁系统钥匙串并重试。".into()),
+        _ => return Err("无法读取系统凭据，请解锁系统钥匙串并重试。".into()),
     };
     make_key(&key)
 }
@@ -71,9 +71,9 @@ fn entry_key(entry: &keyring::Entry, create: bool) -> Result<aead::LessSafeKey> 
 impl Vault {
     pub fn open(window: &tauri::WebviewWindow) -> Result<(Self, Store)> {
         let dir = window.path().app_data_dir().map_err(|e| e.to_string())?;
-        let mut vault = Self::lock(dir)?;
+        let mut vault = Self::lock(dir, &window.config().identifier)?;
         let store = if vault.path.try_exists().map_err(|e| e.to_string())? {
-            vault.key = Some(system_key(false)?);
+            vault.key = Some(system_key(&vault.service, false)?);
             vault.read()?
         } else {
             Store::default()
@@ -81,7 +81,7 @@ impl Vault {
         Ok((vault, store))
     }
 
-    fn lock(dir: PathBuf) -> Result<Self> {
+    fn lock(dir: PathBuf, service: &str) -> Result<Self> {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let lock = File::options()
             .read(true)
@@ -91,9 +91,10 @@ impl Vault {
             .open(dir.join("postgres.lock"))
             .map_err(|e| e.to_string())?;
         lock.try_lock()
-            .map_err(|_| "另一个原型窗口正在使用连接配置，请关闭后重试。")?;
+            .map_err(|_| "另一个窗口正在使用连接配置，请关闭后重试。")?;
         Ok(Self {
             path: dir.join("postgres.bin"),
+            service: service.to_owned(),
             _lock: lock,
             key: None,
         })
@@ -118,7 +119,7 @@ impl Vault {
 
     pub fn write(&mut self, store: &Store) -> Result<()> {
         if self.key.is_none() {
-            self.key = Some(system_key(true)?);
+            self.key = Some(system_key(&self.service, true)?);
         }
         let nonce = random::<{ aead::NONCE_LEN }>()?;
         let mut bytes = serde_json::to_vec(store).map_err(|e| e.to_string())?;
@@ -154,8 +155,8 @@ mod tests {
     #[ignore = "creates and removes a temporary credential in the native key store"]
     fn temporary_system_credential() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
-        let mut vault = Vault::lock(dir.path().to_owned())?;
-        let service = format!("{SERVICE}.test.{}", uuid::Uuid::new_v4());
+        let mut vault = Vault::lock(dir.path().to_owned(), "dev.devtools.workbench.test")?;
+        let service = format!("dev.devtools.workbench.test.{}", uuid::Uuid::new_v4());
         let entry = keyring::Entry::new(&service, "fixture").unwrap();
         assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
         vault.key = Some(entry_key(&entry, true)?);
@@ -166,7 +167,7 @@ mod tests {
                 .insert("fixture".into(), Value::from("SELECT 42"));
             vault.write(&sample)?;
             drop(vault);
-            let mut reopened = Vault::lock(dir.path().to_owned())?;
+            let mut reopened = Vault::lock(dir.path().to_owned(), "dev.devtools.workbench.test")?;
             reopened.key = Some(entry_key(&entry, false)?);
             reopened.read()
         })();
@@ -178,8 +179,8 @@ mod tests {
     #[test]
     fn encrypted_round_trip_and_corruption() {
         let dir = tempfile::tempdir().unwrap();
-        let mut vault = Vault::lock(dir.path().to_owned()).unwrap();
-        assert!(Vault::lock(dir.path().to_owned()).is_err());
+        let mut vault = Vault::lock(dir.path().to_owned(), "dev.devtools.workbench.test").unwrap();
+        assert!(Vault::lock(dir.path().to_owned(), "dev.devtools.workbench.test").is_err());
         let key = random::<32>().unwrap();
         vault.key = Some(make_key(&key).unwrap());
         let mut store = Store::default();
@@ -195,7 +196,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&first).contains("fixture-passphrase"));
         vault.write(&store).unwrap();
         drop(vault);
-        let mut vault = Vault::lock(dir.path().to_owned()).unwrap();
+        let mut vault = Vault::lock(dir.path().to_owned(), "dev.devtools.workbench.test").unwrap();
         vault.key = Some(make_key(&key).unwrap());
         let mut second = fs::read(&vault.path).unwrap();
         assert_ne!(first, second);

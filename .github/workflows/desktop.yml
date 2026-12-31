@@ -1,26 +1,61 @@
 name: Desktop installers
 
+# Pushes (including tags) can never publish. The prototype branch can request
+# disposable stable-channel installers without access to release credentials.
 on:
   push:
-    branches: [main]
-    tags: ['v*']
+    branches: [main, prototype/tauri-postgres]
   pull_request:
   workflow_dispatch:
     inputs:
       sign:
-        description: Sign installers using configured release credentials
+        description: Use optional Windows Authenticode and Apple Developer ID credentials on main
         type: boolean
         default: false
+      publish:
+        description: Publish a stable release from main after verification (requires the updater key)
+        type: boolean
+        default: false
+      confirmation:
+        description: To publish, type the existing vX.Y.Z tag pointing to the current main commit
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    if: >-
+      github.event_name != 'push' || github.ref == 'refs/heads/main' ||
+      contains(github.event.head_commit.message, '[tauri-stable-check]')
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/plan.mjs
+
   integration:
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
@@ -28,8 +63,8 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - run: npm run check
-      - run: node --test tests/desktop-ci.test.mjs
-      - run: npm run build
+      - run: node --test tests/desktop-ci.test.mjs tests/tauri-update.test.mjs tests/migration.test.mjs
+      - run: npm run build:ui
       - run: docker compose -f compose.test.yml up -d --wait
       - run: npm test
         env:
@@ -37,50 +72,47 @@ jobs:
       - if: always()
         run: docker compose -f compose.test.yml down -v
 
-  prepare:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && (github.ref_type == 'tag' ||
-      contains(github.event.head_commit.message, '[retry-release]') ||
-      contains(github.event.head_commit.message, '[reuse-installers]')))
-    runs-on: ubuntu-latest
-    outputs:
-      build: ${{ steps.plan.outputs.build }}
-      publish: ${{ steps.plan.outputs.publish }}
-      cross: ${{ steps.plan.outputs.cross }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - id: plan
-        run: node scripts/ci/plan.mjs
-
   windows:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
     uses: ./.github/workflows/installer.yml
     with:
-      os: ${{ inputs.sign && 'windows-2022' || 'ubuntu-latest' }}
+      os: windows-2025
       arch: x64
       sign: ${{ inputs.sign || false }}
-    secrets: inherit
+    secrets:
+      WINDOWS_CERTIFICATE_BASE64: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.WINDOWS_CERTIFICATE_BASE64 || '' }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
 
   intel:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
     uses: ./.github/workflows/installer.yml
     with:
-      os: macos-15-intel
+      os: macos-26-intel
       arch: x64
       sign: ${{ inputs.sign || false }}
-    secrets: inherit
+    secrets:
+      APPLE_CERTIFICATE_BASE64: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_CERTIFICATE_BASE64 || '' }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+      APPLE_ID: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_ID || '' }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+      APPLE_TEAM_ID: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_TEAM_ID || '' }}
+
+  # A workflow_dispatch child need not exist on the default branch yet.
+  branch-arm64:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true' && github.ref != 'refs/heads/main'
+    uses: ./.github/workflows/installer.yml
+    with:
+      os: macos-26
+      arch: arm64
 
   arm64:
     needs: prepare
-    if: needs.prepare.outputs.build == 'true' && needs.prepare.outputs.cross != 'true'
+    if: needs.prepare.outputs.build == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 100
     permissions:
       contents: read
       actions: write
@@ -88,10 +120,10 @@ jobs:
     outputs:
       mode: ${{ steps.native.outputs.mode }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - name: Wait for native ARM64 allocation and validation
@@ -114,202 +146,134 @@ jobs:
       - if: steps.native.outputs.mode == 'native'
         uses: actions/download-artifact@v4
         with:
-          name: devtools-macos-15-arm64
+          name: tauri-stable-macOS-arm64
           run-id: ${{ steps.native.outputs.run_id }}
           github-token: ${{ github.token }}
           path: native
       - if: steps.native.outputs.mode == 'native'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: devtools-macos-15-arm64
+          name: tauri-stable-macOS-arm64
+          compression-level: 0
           path: native/
           overwrite: true
           if-no-files-found: error
 
   cross-arm64:
-    needs: [prepare, arm64]
-    if: >-
-      !cancelled() && needs.prepare.outputs.build == 'true' &&
-      (needs.prepare.outputs.cross == 'true' ||
-      (needs.arm64.result == 'success' && needs.arm64.outputs.mode == 'cross'))
+    needs: arm64
+    if: needs.arm64.outputs.mode == 'cross'
     uses: ./.github/workflows/installer.yml
     with:
-      os: macos-15-intel
+      os: macos-26-intel
       arch: arm64
       sign: ${{ inputs.sign || false }}
-    secrets: inherit
+    secrets:
+      APPLE_CERTIFICATE_BASE64: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_CERTIFICATE_BASE64 || '' }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+      APPLE_ID: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_ID || '' }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+      APPLE_TEAM_ID: ${{ inputs.sign && github.ref == 'refs/heads/main' && secrets.APPLE_TEAM_ID || '' }}
 
-  reuse:
-    needs: prepare
-    if: needs.prepare.outputs.build == 'false'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
+  assemble:
+    needs: [prepare, integration, windows, intel, branch-arm64, arm64, cross-arm64]
     outputs:
-      arm64: ${{ steps.recover.outputs.arm64 }}
-    strategy:
-      matrix:
-        artifact:
-          - devtools-ubuntu-latest-x64
-          - devtools-macos-15-intel-x64
-          - ${{ contains(github.event.head_commit.message, '[cross-arm64]') && 'devtools-macos-15-intel-arm64' || 'devtools-macos-15-arm64' }}
+      sums_digest: ${{ steps.sign.outputs.sums_digest }}
+    if: >-
+      !cancelled() && needs.prepare.outputs.build == 'true' && needs.integration.result == 'success' &&
+      needs.windows.result == 'success' && needs.intel.result == 'success' &&
+      (needs.branch-arm64.result == 'success' || (needs.arm64.result == 'success' &&
+      (needs.arm64.outputs.mode == 'native' || needs.cross-arm64.result == 'success')))
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
-      - id: recover
-        name: Recover an installer built from the same sources by this repository
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT: ${{ matrix.artifact }}
-          RETRY_RELEASE: ${{ contains(github.event.head_commit.message, '[retry-release]') }}
-        run: |
-          set -euo pipefail
-          tag="v$(node -p "require('./package.json').version")"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          sources=(. ':(exclude).github/workflows/**' ':(exclude)README.md')
-          if [[ "$RETRY_RELEASE" == true ]]; then
-            git diff --quiet "refs/tags/$tag" HEAD -- "${sources[@]}"
-          else
-            # Preflight only. The Windows test harness is never packaged.
-            sources+=(':(exclude)scripts/windows-directory-smoke.ps1')
-          fi
-          # A previous automatic fallback may only have produced a cross-built DMG.
-          candidates=("$ARTIFACT")
-          if [[ "$ARTIFACT" == devtools-macos-15-arm64 ]]; then
-            candidates+=(devtools-macos-15-intel-arm64)
-          fi
-          for artifact in "${candidates[@]}"; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=50" \
-              --jq '.artifacts[] | select(.expired == false) | .workflow_run.id' > runs.txt
-            while read -r run; do
-              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > source.json
-              jq -e --arg repo "$GITHUB_REPOSITORY" --arg tag "$tag" '
-                .event == "push" and .head_repository.full_name == $repo and
-                .path == ".github/workflows/desktop.yml" and
-                (.head_branch == "main" or .head_branch == $tag)' source.json >/dev/null || continue
-              sha=$(jq -r .head_sha source.json)
-              git merge-base --is-ancestor "$sha" HEAD || continue
-              git diff --quiet "$sha" HEAD -- "${sources[@]}" || continue
-              echo "Using $artifact from run $run at $sha"
-              gh run download "$run" --name "$artifact" --dir recovered
-              echo "name=$artifact" >> "$GITHUB_OUTPUT"
-              if [[ "$artifact" == *-arm64 ]]; then echo "arm64=$artifact" >> "$GITHUB_OUTPUT"; fi
-              exit 0
-            done < runs.txt
-          done
-          echo "::error::No matching installer for $tag. Retry with a fresh build."
-          exit 1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.recover.outputs.name }}
-          overwrite: true
-          path: recovered/
-          if-no-files-found: error
-
-  windows-smoke:
-    needs: [windows, reuse]
-    if: >-
-      !cancelled() && (needs.windows.result == 'success' || needs.reuse.result == 'success')
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
-      - run: npm ci --ignore-scripts --no-audit --no-fund
       - uses: actions/download-artifact@v4
         with:
-          name: devtools-${{ inputs.sign && 'windows-2022' || 'ubuntu-latest' }}-x64
-          path: out/make
-      - name: Smoke test the installed Windows app
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          trap { Write-Output "::error::Windows installer check failed at line $($_.InvocationInfo.ScriptLineNumber) - $($_.Exception.Message)"; exit 1 }
-          $setup = Get-ChildItem out/make -Filter '*Setup*.exe' -Recurse | Select-Object -First 1
-          if (-not $setup) { throw 'Missing Windows setup executable' }
-          $squirrel = $setup.Name -eq 'DevTools-Workbench-Setup-x64.exe'
-          $flag = if ($squirrel) { '--silent' } else { '/S' }
-          $result = Start-Process -FilePath $setup.FullName -ArgumentList $flag -Wait -PassThru
-          if ($result.ExitCode -ne 0) { throw "Installer returned $($result.ExitCode)" }
-          $folder = if ($squirrel) { 'devtools_workbench' } else { 'Programs\DevTools Workbench' }
-          $install = Join-Path $env:LOCALAPPDATA $folder
-          $exe = Get-ChildItem $install -Filter 'DevTools Workbench.exe' -Recurse | Select-Object -First 1
-          if (-not $exe) { throw 'Missing installed executable' }
-          $env:DEVTOOLS_APP_EXECUTABLE = $exe.FullName
-          node scripts/desktop-smoke.mjs
-          if ($LASTEXITCODE -ne 0) { throw 'Desktop smoke test failed' }
-          if (-not $squirrel) {
-            $uninstaller = Join-Path $install 'Uninstall.exe'
-            $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
-            if ($uninstall.ExitCode -ne 0 -or (Test-Path $exe.FullName)) { throw 'Uninstall failed' }
-          }
-      - name: Verify Windows directory selection, reinstall and uninstall
-        if: ${{ !inputs.sign }}
-        timeout-minutes: 8
-        shell: pwsh
-        run: |
-          $setup = Get-ChildItem out/make -Filter '*-Setup-x64.exe' -Recurse | Select-Object -First 1
-          if (-not $setup) { throw 'Missing NSIS installer' }
-          ./scripts/windows-directory-smoke.ps1 -SetupPath $setup.FullName
-
-  release:
-    needs: [prepare, integration, windows-smoke, intel, arm64, cross-arm64, reuse]
-    if: >-
-      !cancelled() && github.event_name == 'push' && needs.prepare.outputs.publish == 'true' &&
-      needs.integration.result == 'success' && needs.windows-smoke.result == 'success' &&
-      (needs.reuse.result == 'success' ||
-      (needs.intel.result == 'success' && (needs.cross-arm64.result == 'success' ||
-      (needs.arm64.result == 'success' && needs.arm64.outputs.mode == 'native'))))
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: devtools-*
-          path: installers
-      - name: Check release contents and publish the tagged version
+          pattern: tauri-stable-*
+          path: out/tauri-stable
+          merge-multiple: true
+      - name: Verify the exact build and update set without signing credentials
+        run: node scripts/ci/tauri-update.mjs --stable "$GITHUB_SHA" --check
+      - if: needs.prepare.outputs.publish == 'true'
+        name: Check source, tag and release notes again before signing
         env:
           GH_TOKEN: ${{ github.token }}
-          ARM64_ARTIFACT: ${{ needs.reuse.outputs.arm64 || (needs.cross-arm64.result == 'success' && 'devtools-macos-15-intel-arm64' || 'devtools-macos-15-arm64') }}
-        shell: bash
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ARM_MODE: ${{ needs.arm64.outputs.mode }}
         run: |
-          set -euo pipefail
-          version=$(node -p "require('./package.json').version")
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          TAG="v$version"
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            test "$GITHUB_REF_NAME" = "$TAG"
-          else
-            # Retry a failed release without moving the tag or changing application sources.
-            git diff --exit-code "refs/tags/$TAG" HEAD -- . ':(exclude).github/workflows/**' ':(exclude)README.md'
+          node scripts/ci/plan.mjs --require-release
+          if [[ "$ARM_MODE" == cross ]]; then
+            printf '\n\nApple 芯片版在 Intel Mac 交叉构建并校验了架构和镜像，尚未在 Apple 芯片上启动验证。\n' >> "releases/$TAG.md"
           fi
-          notes="releases/$TAG.md"
-          test -s "$notes"
-          # Re-runs can leave both architectures' build variants in the artifact list.
-          arm="installers/$ARM64_ARTIFACT"
-          if [[ "$ARM64_ARTIFACT" == devtools-macos-15-intel-arm64 ]]; then
-            test -s "$arm/ARM64-CROSS-BUILD.txt"
-            printf '\n\n**Apple 芯片版验证范围**　此 DMG 在 Intel Mac 上交叉构建，已校验 ARM64 架构、应用签名完整性及安装包中的程序逻辑。本次未在 Apple 芯片设备上原生启动。\n' >> "$notes"
-          else
-            test "$ARM64_ARTIFACT" = devtools-macos-15-arm64
-            test ! -e "$arm/ARM64-CROSS-BUILD.txt"
-          fi
-          mkdir publish
-          cp "installers/devtools-macos-15-intel-x64/DevTools Workbench-$version-x64.dmg" "publish/DevTools-Workbench-$version-macOS-x64.dmg"
-          cp "$arm/DevTools Workbench-$version-arm64.dmg" "publish/DevTools-Workbench-$version-macOS-arm64.dmg"
-          cp "installers/devtools-ubuntu-latest-x64/DevTools-Workbench-$version-Setup-x64.exe" publish/
-          (cd publish && sha256sum *.exe *.dmg > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
-          gh release create "$TAG" publish/* --verify-tag --title "DevTools Workbench $TAG" --notes-file "$notes"
+      - if: needs.prepare.outputs.publish == 'true'
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - if: needs.prepare.outputs.publish == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+        id: sign
+        name: Sign all three updater payloads and verify the embedded public key
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          node scripts/ci/tauri-update.mjs --stable "$GITHUB_SHA"
+          echo "sums_digest=$(sha256sum "out/tauri-release/$VERSION/SHA256SUMS.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - if: needs.prepare.outputs.publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: signed-tauri-release
+          path: out/tauri-release/${{ needs.prepare.outputs.version }}/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  publish:
+    needs: [prepare, assemble]
+    if: >-
+      !cancelled() && needs.assemble.result == 'success' && needs.prepare.outputs.publish == 'true' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.publish && inputs.confirmation == needs.prepare.outputs.tag
+    runs-on: ubuntu-latest
+    concurrency: desktop-stable-release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-tauri-release
+          path: out/tauri-release/${{ env.VERSION }}
+      - name: Verify local assets, then upload a draft for remote integrity checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUMS_DIGEST: ${{ needs.assemble.outputs.sums_digest }}
+        run: |
+          node scripts/ci/plan.mjs --require-release
+          files="out/tauri-release/$VERSION"
+          test "$SUMS_DIGEST" = "$(sha256sum "$files/SHA256SUMS.txt" | cut -d' ' -f1)"
+          node scripts/ci/check-release.mjs "$TAG" --local
+          jq -er .notes "$files/latest.json" > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" "$files/"* --verify-tag --draft --title "DevTools Workbench $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          node scripts/ci/check-release.mjs "$TAG" --draft
+      - name: Publish only if neither main nor the pre-existing tag has moved
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/ci/plan.mjs --require-release
+          gh release edit "$TAG" --draft=false --latest
           node scripts/ci/check-release.mjs "$TAG"

@@ -1,3 +1,5 @@
+mod transfer;
+
 use crate::{
     files::{self, Files},
     pg::{self, Result},
@@ -22,6 +24,7 @@ pub struct Workspace(Arc<Mutex<Registry>>);
 struct Registry {
     data: Store,
     vault: Option<Vault>,
+    migration: Option<transfer::Preview>,
     files: Files,
     sessions: HashMap<String, Arc<Session>>,
     pending: HashMap<String, Pending>,
@@ -155,7 +158,7 @@ impl Store {
     fn config(&self, key: &str) -> Result<&Value> {
         self.profiles
             .get(key)
-            .ok_or_else(|| "原型连接已失效，请重新创建。".into())
+            .ok_or_else(|| "连接已失效，请重新创建。".into())
     }
     fn save(&mut self, mut cfg: Value) -> Result<Value> {
         service::normalize(&mut cfg);
@@ -212,6 +215,10 @@ impl Store {
         value["id"] = json!(key);
         value["updatedAt"] = json!(millis());
         self.queries.insert(key, value.clone());
+        self.check_query_limits()?;
+        Ok(value)
+    }
+    pub(crate) fn check_query_limits(&self) -> Result<()> {
         if self.queries.len() > 500
             || serde_json::to_vec(&self.queries)
                 .map_err(|e| e.to_string())?
@@ -220,7 +227,7 @@ impl Store {
         {
             return Err("保存查询上限为 500 条，合计不得超过 8 MiB。".into());
         }
-        Ok(value)
+        Ok(())
     }
 }
 
@@ -273,6 +280,11 @@ impl Workspace {
         }
         self.registry().load(window)?;
         match method {
+            "inspectMigration" => return self.inspect_migration(window, string(0)?).await,
+            "discardMigration" => {
+                self.registry().discard_migration(string(0)?);
+                return Ok(Value::Null);
+            }
             "list" => {
                 let reg = self.registry();
                 let mut items: Vec<_> = reg.data.profiles.values().map(summary).collect();

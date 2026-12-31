@@ -1,5 +1,5 @@
 # Exercise an installed release build in a fresh, disposable Windows environment.
-param([Parameter(Mandatory)][string]$SetupPath, [string]$Baseline)
+param([Parameter(Mandatory)][string]$SetupPath, [string]$Baseline, [switch]$Stable)
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
   throw 'Requires a disposable GitHub-hosted Windows runner.'
@@ -8,14 +8,40 @@ if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONME
 $started = Get-Date
 $stage = 'install'
 $app = $null
-$folder = Join-Path $env:LOCALAPPDATA 'DevTools Workbench Tauri'
-$exe = Join-Path $folder 'devtools-pg-prototype.exe'
-$data = Join-Path $env:APPDATA 'dev.devtools.workbench.pgprototype'
+$configPath = if ($Stable) { 'src-tauri/tauri.conf.json' } else { 'src-tauri/tauri.preview.conf.json' }
+$config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+$product = $config.productName
+$binary = $config.mainBinaryName + '.exe'
+$folder = Join-Path $env:LOCALAPPDATA $product
+$exe = Join-Path $folder $binary
+$data = Join-Path $env:APPDATA $config.identifier
 $marker = Join-Path $data 'keep-test.txt'
 $stderr = Join-Path $env:RUNNER_TEMP 'tauri-startup.stderr'
 try {
   if (Test-Path -LiteralPath $folder) { throw 'Expected a clean runner.' }
   $arguments = "/S /D=$folder"
+  if ($Stable) {
+    $stage = 'reject a conflicting Electron installation'
+    $oldKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DevToolsWorkbench'
+    if (Test-Path -LiteralPath $oldKey) { throw 'Expected an empty legacy registration' }
+    $legacy = Join-Path $env:RUNNER_TEMP 'Old Electron'
+    New-Item -ItemType Directory -Path $legacy | Out-Null
+    $oldExe = Join-Path $legacy 'DevTools Workbench.exe'
+    Set-Content -LiteralPath $oldExe -Value 'preserve'
+    New-Item -Path $oldKey | Out-Null
+    try {
+      New-ItemProperty -LiteralPath $oldKey -Name InstallLocation -Value $legacy | Out-Null
+      $blocked = Start-Process -FilePath (Resolve-Path -LiteralPath $SetupPath).Path -ArgumentList $arguments -PassThru
+      if (-not $blocked.WaitForExit(120000) -or $blocked.ExitCode -ne 14) { throw 'Expected Electron conflict exit code 14' }
+      if ((Test-Path $exe) -or (Get-Content -LiteralPath $oldExe -Raw).Trim() -ne 'preserve') {
+        throw 'Installer changed an existing installation'
+      }
+    } finally {
+      Remove-Item -LiteralPath $oldKey
+    }
+    $stage = 'install'
+    $arguments = '/S'
+  }
   if ($Baseline) {
     $previous = Start-Process -FilePath $Baseline -ArgumentList $arguments -PassThru
     if (-not $previous.WaitForExit(120000) -or $previous.ExitCode -ne 0) { throw 'Baseline installation failed' }
@@ -30,13 +56,26 @@ try {
   if (-not $setup.WaitForExit(120000)) { throw 'Installation timed out' }
   if ($setup.ExitCode -ne 0) { throw "Installer returned $($setup.ExitCode)" }
   if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing installed executable at $exe" }
+  if ($Stable) {
+    if ((Get-FileHash $exe).Hash -ne (Get-FileHash "src-tauri/target/release/$binary").Hash) {
+      throw 'Installed executable differs from the verified release binary'
+    }
+    if ($env:DEVTOOLS_SIGN_RELEASE -eq '1') {
+      foreach ($file in $SetupPath, $exe) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $file
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:WINDOWS_CERTIFICATE_THUMBPRINT) {
+          throw "Invalid Windows code signature for $file"
+        }
+      }
+    }
+  }
   if ($Baseline -and (Get-FileHash $exe).Hash -eq $oldHash) { throw 'Upgrade did not replace the old app' }
   if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne 'preserve') { throw 'Upgrade removed application data' }
   Get-ChildItem -LiteralPath $folder | Select-Object Name, Length
   $stage = 'check shortcuts'
   $shell = New-Object -ComObject WScript.Shell
   foreach ($location in 'DesktopDirectory', 'Programs') {
-    $link = Join-Path ([Environment]::GetFolderPath($location)) 'DevTools Workbench Tauri.lnk'
+    $link = Join-Path ([Environment]::GetFolderPath($location)) "$product.lnk"
     if (Test-Path -LiteralPath $link) {
       $target = $shell.CreateShortcut($link).TargetPath
       Write-Host "Shortcut $link -> $target"
@@ -63,7 +102,7 @@ try {
   Write-Output "::error::Windows $stage failed - $($_.Exception.Message)"
   if (Test-Path $stderr) { Get-Content $stderr -Tail 15 | ForEach-Object { Write-Output "::error::$_" } }
   Get-WinEvent -FilterHashtable @{ LogName='Application'; StartTime=$started; Level=2 } -ErrorAction SilentlyContinue |
-    Where-Object Message -Match 'devtools-pg-prototype' | Select-Object -First 2 -ExpandProperty Message
+    Where-Object Message -Match $config.mainBinaryName | Select-Object -First 2 -ExpandProperty Message
   throw
 } finally {
   if ($app -and -not $app.HasExited) { $app.Kill($true) }
@@ -72,10 +111,10 @@ try {
 # Exercise the same HKCU registration and sibling uninstaller as the Settings
 # dialog. Only this disposable, previously empty runner ever uses silent mode.
 $stage = 'uninstall'
-$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DevTools Workbench Tauri'
+$key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$product"
 $record = Get-ItemProperty -LiteralPath $key
 $helper = Join-Path $folder 'uninstall.exe'
-if ($record.MainBinaryName -ne 'devtools-pg-prototype.exe' -or
+if ($record.MainBinaryName -ne $binary -or
     $record.InstallLocation -ne ('"' + $folder + '"') -or
     $record.UninstallString -ne ('"' + $helper + '"')) {
   throw 'The NSIS registration does not match the installed workbench'
@@ -90,7 +129,7 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 if ($i -eq 60) { throw 'Uninstall left the executable or its registration behind' }
 foreach ($location in 'DesktopDirectory', 'Programs') {
-  $link = Join-Path ([Environment]::GetFolderPath($location)) 'DevTools Workbench Tauri.lnk'
+  $link = Join-Path ([Environment]::GetFolderPath($location)) "$product.lnk"
   if (Test-Path -LiteralPath $link) { throw "Uninstall left a shortcut at $link" }
 }
 if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne 'preserve') { throw 'Uninstall removed user data' }

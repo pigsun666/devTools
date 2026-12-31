@@ -30,17 +30,21 @@ fn file_error(error: impl std::fmt::Display) -> String {
 }
 
 fn read_limited(path: &Path) -> Result<Vec<u8>> {
+    read_bounded(path, MAX_INPUT)
+}
+
+pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let file = File::open(path).map_err(file_error)?;
     let meta = file.metadata().map_err(file_error)?;
     let too_large = "文件大小超出允许范围。";
-    if !meta.is_file() || meta.len() > MAX_INPUT {
+    if !meta.is_file() || meta.len() > limit {
         return Err(too_large.into());
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_INPUT + 1)
+    file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(file_error)?;
-    if bytes.len() as u64 > MAX_INPUT {
+    if bytes.len() as u64 > limit {
         return Err(too_large.into());
     }
     Ok(bytes)

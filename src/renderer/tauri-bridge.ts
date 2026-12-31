@@ -1,7 +1,15 @@
 import type { DesktopBridge, PostgresSessionInfo } from '../shared/contracts';
 import { splitStatements } from '../shared/pg-sql';
 
-type MaintenanceMethod = 'appInfo' | 'checkUpdate' | 'downloadUpdate' | 'installUpdate' | 'uninstallApp';
+type MaintenanceMethod = 'appInfo' | 'checkUpdate' | 'downloadUpdate' | 'installUpdate' | 'uninstallApp'
+  | 'inspectMigration' | 'commitMigration' | 'discardMigration';
+export type MigrationPreview = {
+  token: string;
+  empty: boolean;
+  profiles: { id: string; tool: string }[];
+  storage: Record<string, string>;
+  summary: { profiles: number; queries: number; skippedProfiles: number; skippedQueries: number; orphanedQueries: number };
+};
 export type UpdateCheck = { state: 'current' | 'unpublished' } | { state: 'available'; version: string; notes?: string };
 export type DownloadProgress = { received: number; total: number | null };
 
@@ -32,7 +40,10 @@ async function invoke<T>(method: MaintenanceMethod, ...args: string[]): Promise<
 }
 
 export const maintenance = {
-  info: () => invoke<{ version: string; arch: string }>('appInfo'),
+  info: () => invoke<{ version: string; arch: string; preview: boolean; productName: string }>('appInfo'),
+  inspectMigration: (password: string) => invoke<MigrationPreview | null>('inspectMigration', password),
+  commitMigration: (token: string) => invoke<void>('commitMigration', token),
+  discardMigration: (token: string) => invoke<void>('discardMigration', token),
   check: () => invoke<UpdateCheck>('checkUpdate'),
   async download(version: string, progress: (value: DownloadProgress) => void) {
     const stop = await tauri?.event.listen<DownloadProgress>('updateProgress', event => progress(event.payload));

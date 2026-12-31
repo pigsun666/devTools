@@ -1,28 +1,32 @@
-// Package the native Tauri build as a test artifact. No release or tag operations.
+// Stage native installers for preview tests or for the separate release job.
+// No updater signing keys, GitHub releases or tag operations here.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync } from 'node:fs';
+import { channel, digest, filesFor, staging } from './tauri-artifacts.mjs';
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const target = process.argv[2];
-const config = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'));
-const version = JSON.parse(readFileSync('package.json', 'utf8')).version;
+const stable = process.argv.includes('--stable');
+const signed = stable && process.env.DEVTOOLS_SIGN_RELEASE === '1';
+const config = channel(stable);
+const { version } = config;
 const revision = process.env.GITHUB_SHA;
-assert.equal(version, config.version);
 assert.match(revision, /^[a-f0-9]{40}$/);
 const windows = target === 'Windows-x64';
 assert.ok(windows || target === 'macOS-x64' || target === 'macOS-arm64');
 const cross = windows && process.platform === 'linux';
+assert(!stable || !cross, 'Release Windows installers require a native Windows runner');
 if (!cross) assert.equal(process.platform, windows ? 'win32' : 'darwin');
-const release = resolve('src-tauri/target', cross ? 'x86_64-pc-windows-gnu' : '', 'release');
-const out = 'out/tauri-preview';
+const crossMac = target === 'macOS-arm64' && process.arch === 'x64';
+const release = resolve('src-tauri/target', cross ? 'x86_64-pc-windows-gnu' : crossMac ? 'aarch64-apple-darwin' : '', 'release');
+const out = stable ? staging : 'out/tauri-preview';
+const assets = filesFor(version, target);
 const name = `DevTools-Workbench-Tauri-${version}-test-${revision.slice(0, 7)}-${target}`;
-const installer = join(out, name + (windows ? '-setup.exe' : '.dmg'));
-const binary = 'devtools-pg-prototype';
+const installer = join(out, stable ? assets.installer : name + (windows ? '-setup.exe' : '.dmg'));
+const binary = config.mainBinaryName;
 const run = (program, ...args) => execFileSync(program, args, { encoding: 'utf8' }).trim();
-const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 function checkBinary(path) {
   const data = readFileSync(path);
   assert(!data.includes('DEVTOOLS_BENCH_FILE'), 'Unexpected benchmark hooks');
@@ -66,12 +70,17 @@ if (windows) {
   assert.equal(run('/usr/libexec/PlistBuddy', '-c', 'Print :CFBundleIdentifier', plist), config.identifier);
   assert.equal(run('/usr/libexec/PlistBuddy', '-c', 'Print :CFBundleShortVersionString', plist), version);
   checkBinary(join(stage, executable));
-  // Ad hoc signature only, including the ARM64 executable. No Apple credentials.
-  run('codesign', '--force', '--sign', '-', '--timestamp=none', bundle);
+  // Never overwrite a Developer ID signature or its notarization ticket.
+  if (signed) {
+    run('xcrun', 'stapler', 'validate', bundle);
+    run('spctl', '--assess', '--type', 'execute', bundle);
+  } else {
+    run('codesign', '--force', '--sign', '-', '--timestamp=none', bundle);
+  }
   run('codesign', '--verify', '--strict', bundle);
   // Archive the very same signed .app that will be on the disk image.
   // No updater private key is required or exposed on the build runner.
-  const archive = join(out, name + '.app.tar.gz');
+  const archive = join(out, stable ? assets.update : name + '.app.tar.gz');
   execFileSync('/usr/bin/tar', ['-czf', archive, '-C', stage, app], {
     env: { ...process.env, COPYFILE_DISABLE: '1' },
   });
@@ -83,6 +92,12 @@ if (windows) {
   symlinkSync('/Applications', join(stage, 'Applications'));
   run('hdiutil', 'create', '-quiet', '-fs', 'HFS+', '-format', 'UDZO',
     '-volname', config.productName, '-srcfolder', stage, installer);
+  if (signed) {
+    run('codesign', '--sign', process.env.APPLE_SIGNING_IDENTITY, '--timestamp', installer);
+    run('xcrun', 'notarytool', 'submit', installer, '--keychain-profile', 'devtools-notary', '--wait');
+    run('xcrun', 'stapler', 'staple', installer);
+    run('xcrun', 'stapler', 'validate', installer);
+  }
   run('hdiutil', 'verify', installer);
   run('hdiutil', 'attach', '-readonly', '-nobrowse', '-noautoopen', '-mountpoint', mount, installer);
   try {
@@ -91,6 +106,12 @@ if (windows) {
   } finally {
     run('hdiutil', 'detach', mount);
   }
+}
+if (stable) {
+  copyFileSync(join('out/tauri-migration', assets.migration), join(out, assets.migration));
+  run(windows ? '7z' : '/usr/bin/unzip', windows ? 't' : '-tq', join(out, assets.migration));
+  const files = Object.fromEntries(assets.names.map(file => [file, digest(join(out, file))]));
+  writeFileSync(join(out, target + '.json'), JSON.stringify({ revision, version, target, files }, null, 2) + '\n');
 }
 const sha256 = digest(installer);
 console.log(sha256, installer);

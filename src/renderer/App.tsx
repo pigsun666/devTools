@@ -813,7 +813,7 @@ export function App() {
               </button>
             );
           })}
-          {isTauriWorkbench && <AppMaintenance canExit={() =>
+          {isTauriWorkbench && <AppMaintenance canImport={() => ready && !latestTabs.current.length && !sessions.length} canExit={() =>
             !dirtyTabs.current.size && !reservations.current.size && !request.pending &&
             !latestTabs.current.some(tab => tab.type === 'form')
           } />}

@@ -1,11 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DevTools Workbench Tauri",
-  "version": "0.2.17",
-  "identifier": "dev.devtools.workbench.pgprototype",
+  "productName": "DevTools Workbench",
+  "version": "0.2.18",
+  "identifier": "dev.devtools.workbench",
   "build": {
-    "beforeBuildCommand": "npm run build:pg-ui",
-    "frontendDist": "../dist/pg-ui"
+    "beforeBuildCommand": "npm run build:ui",
+    "frontendDist": "../dist/pg-ui",
+    "beforeDevCommand": "npm run build:ui"
   },
   "app": {
     "withGlobalTauri": true,
@@ -54,13 +55,14 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://github.com/pigsun666/devTools/releases/download/tauri-preview/latest.json"
+        "https://github.com/pigsun666/devTools/releases/latest/download/latest.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYzMUI2RTEzQzI1NEMyMDUKUldRRndsVENFMjRiWTdwak1EeFRUeTVQclovZk9uT0ppZ3VkaUFIYWRLNjJxSmJmWjk2ZndkK08K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBCQTRGQ0VEMjc1MkFCOTQKUldTVXExSW43ZnlrQzMxTStBUGlxd1BuK3g0QTF4Z05WZTVsZWFrVDhhbnJma09JRXhBWXd5U2EK",
       "requireSignedVersion": true,
       "windows": {
         "installMode": "passive"
       }
     }
-  }
+  },
+  "mainBinaryName": "devtools-workbench"
 }

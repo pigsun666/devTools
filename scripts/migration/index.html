@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DevTools 旧版迁移助手</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="renderer.js"></script>
+</head>
+<body>
+  <main>
+    <small>DevTools Workbench · Electron</small>
+    <h1>导出旧版数据</h1>
+    <p>请先完全退出旧版。助手将导出连接及凭据、收藏 SQL、本地草稿、查询历史、布局和主题。原文件会保留。</p>
+    <form autocomplete="off">
+      <label>迁移口令<input id="password" type="password" required autocomplete="new-password" maxlength="256" autofocus></label>
+      <p>请使用独立的长口令（12 至 256 个 UTF-8 字节），导入时需要再次输入。忘记口令可重新导出。</p>
+      <label>再次输入口令<input id="repeat" type="password" required autocomplete="new-password" maxlength="256"></label>
+      <button type="submit">保存加密迁移文件…</button>
+    </form>
+    <p role="status" aria-live="polite">在新版的「应用设置」中导入 .dtmigration 文件。迁移完成后请妥善保管或删除该文件。</p>
+  </main>
+</body>
+</html>

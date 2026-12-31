@@ -23,12 +23,43 @@ struct Candidate {
 const BUSY: &str = "正在处理更新，请稍后再试。";
 const STALE: &str = "更新状态已变化，请重新检查。";
 const INVALID: &str = "更新清单无效或缺少当前平台的安装包。";
-const CHANNEL: &str = "https://github.com/pigsun666/devTools/releases/download/tauri-preview/";
+const RELEASES: &str = "https://github.com/pigsun666/devTools/releases";
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum Channel {
+    Stable,
+    Preview,
+}
+
+impl Channel {
+    fn for_app(identifier: &str) -> Result<Self> {
+        match identifier {
+            "dev.devtools.workbench" => Ok(Self::Stable),
+            "dev.devtools.workbench.pgprototype" => Ok(Self::Preview),
+            _ => Err("无法识别当前应用的更新通道。".into()),
+        }
+    }
+    fn endpoint(self) -> String {
+        match self {
+            Self::Stable => format!("{RELEASES}/latest/download/latest.json"),
+            Self::Preview => format!("{RELEASES}/download/tauri-preview/latest.json"),
+        }
+    }
+    fn asset(self, version: &str, suffix: &str) -> String {
+        let tag = match self {
+            Self::Stable => format!("v{version}"),
+            Self::Preview => "tauri-preview".into(),
+        };
+        format!("{RELEASES}/download/{tag}/DevTools-{version}-{suffix}")
+    }
+}
 const MANIFEST_LIMIT: usize = 256 * 1024;
 const PACKAGE_LIMIT: usize = 128 * 1024 * 1024;
 
 pub fn info(window: &WebviewWindow) -> Value {
-    json!({"version":window.package_info().version.to_string(), "arch":std::env::consts::ARCH})
+    let config = window.config();
+    json!({"version":window.package_info().version.to_string(), "arch":std::env::consts::ARCH,
+        "productName": config.product_name, "preview": Channel::for_app(&config.identifier) == Ok(Channel::Preview)})
 }
 
 fn client(timeout: u64) -> Result<Client> {
@@ -62,7 +93,7 @@ async fn read_body(
     Ok(bytes)
 }
 
-fn select(updater: &Updater, manifest: Value) -> Result<Option<Update>> {
+fn select(updater: &Updater, channel: Channel, manifest: Value) -> Result<Option<Update>> {
     let Some(update) = updater.restore_update(manifest).map_err(|_| INVALID)? else {
         return Ok(None);
     };
@@ -72,7 +103,7 @@ fn select(updater: &Updater, manifest: Value) -> Result<Option<Update>> {
         ("macos", "aarch64") => "darwin-aarch64.app.tar.gz",
         _ => return Err("此平台暂不支持在线更新。".into()),
     };
-    if update.download_url.as_str() != format!("{CHANNEL}DevTools-{}-{suffix}", update.version)
+    if update.download_url.as_str() != channel.asset(&update.version, suffix)
         || update.signature.trim().is_empty()
     {
         return Err(INVALID.into());
@@ -118,12 +149,14 @@ impl Maintenance {
     pub async fn check(&self, window: &WebviewWindow) -> Result<Value> {
         let mut slot = self.candidate.try_lock().map_err(|_| BUSY)?;
         *slot = None;
+        let channel = Channel::for_app(&window.config().identifier)?;
         let endpoint = window
             .config()
             .plugins
             .0
             .get("updater")
             .and_then(|v| v["endpoints"][0].as_str())
+            .filter(|s| *s == channel.endpoint())
             .ok_or(INVALID)?;
         let response = client(15)?
             .get(endpoint)
@@ -139,7 +172,7 @@ impl Maintenance {
         let body = read_body(response, MANIFEST_LIMIT, |_, _| {}).await?;
         let manifest = serde_json::from_slice(&body).map_err(|_| INVALID)?;
         let updater = window.updater().map_err(|_| "无法初始化更新器。")?;
-        let Some(update) = select(&updater, manifest)? else {
+        let Some(update) = select(&updater, channel, manifest)? else {
             return Ok(json!({"state":"current"}));
         };
         let summary = json!({"state":"available","version":update.version,"notes":update.body});
@@ -182,13 +215,16 @@ impl Maintenance {
         #[cfg(target_os = "macos")]
         {
             let exe = std::env::current_exe().map_err(|_| "无法定位应用。")?;
-            if !exe.ends_with("DevTools Workbench Tauri.app/Contents/MacOS/devtools-pg-prototype")
+            let config = window.config();
+            let product = config.product_name.as_deref().ok_or(INVALID)?;
+            let binary = config.main_binary_name.as_deref().ok_or(INVALID)?;
+            if !exe.ends_with(format!("{product}.app/Contents/MacOS/{binary}"))
                 || exe.starts_with("/Volumes")
                 || exe.to_string_lossy().contains("/AppTranslocation/")
             {
-                return Err(
-                    "请将 DevTools Workbench Tauri.app 拖入「应用程序」后打开，再安装更新。".into(),
-                );
+                return Err(format!(
+                    "请将 {product}.app 拖入「应用程序」后打开，再安装更新。"
+                ));
             }
         }
         // install verifies the bytes again. NSIS starts the new process on
@@ -209,7 +245,7 @@ mod tests {
         let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let plugin = &config["plugins"]["updater"];
         assert_eq!(plugin["requireSignedVersion"], true);
-        assert_eq!(plugin["endpoints"][0], format!("{CHANNEL}latest.json"));
+        assert_eq!(plugin["endpoints"][0], Channel::Stable.endpoint());
         let mut context = mock_context(noop_assets());
         context
             .config_mut()
@@ -231,10 +267,45 @@ mod tests {
                 ".app.tar.gz"
             };
             platforms[platform] = json!({
-                "url":format!("{CHANNEL}DevTools-{version}-{platform}{suffix}"), "signature":signature
+                "url":Channel::Stable.asset(version, &format!("{platform}{suffix}")), "signature":signature
             });
         }
         json!({"version":version, "platforms":platforms})
+    }
+
+    #[test]
+    fn updates_are_bound_to_the_installation_channel() {
+        let stable: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let preview: Value =
+            serde_json::from_str(include_str!("../tauri.preview.conf.json")).unwrap();
+        assert_ne!(
+            stable["plugins"]["updater"]["pubkey"],
+            preview["plugins"]["updater"]["pubkey"]
+        );
+        for (config, channel) in [(&stable, Channel::Stable), (&preview, Channel::Preview)] {
+            assert_eq!(
+                Channel::for_app(config["identifier"].as_str().unwrap()).unwrap(),
+                channel
+            );
+            let plugin = &config["plugins"]["updater"];
+            assert_eq!(plugin["endpoints"], json!([channel.endpoint()]));
+            assert_eq!(plugin["requireSignedVersion"], true);
+        }
+        assert!(Channel::for_app("other").is_err());
+        let app = app();
+        let updater = app.updater().unwrap();
+        let mut preview = manifest("1.0.0", "signature");
+        assert!(select(&updater, Channel::Preview, preview.clone()).is_err());
+        for entry in preview["platforms"].as_object_mut().unwrap().values_mut() {
+            entry["url"] = json!(entry["url"]
+                .as_str()
+                .unwrap()
+                .replace("/v1.0.0/", "/tauri-preview/"));
+        }
+        assert!(select(&updater, Channel::Stable, preview.clone()).is_err());
+        assert!(select(&updater, Channel::Preview, preview)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -242,18 +313,23 @@ mod tests {
         let app = app();
         let updater = app.updater().unwrap();
         for version in ["0.0.1", "0.1.0"] {
-            assert!(select(&updater, manifest(version, "test"))
+            assert!(select(&updater, Channel::Stable, manifest(version, "test"))
                 .unwrap()
                 .is_none());
         }
-        assert!(select(&updater, json!({"version":"1.0.0", "platforms":{}})).is_err());
-        assert!(select(&updater, manifest("1.0.0", "")).is_err());
+        assert!(select(
+            &updater,
+            Channel::Stable,
+            json!({"version":"1.0.0", "platforms":{}})
+        )
+        .is_err());
+        assert!(select(&updater, Channel::Stable, manifest("1.0.0", "")).is_err());
         let mut wrong = manifest("1.0.0", "test");
         for entry in wrong["platforms"].as_object_mut().unwrap().values_mut() {
             entry["url"] = json!("https://example.com/other.exe");
         }
-        assert!(select(&updater, wrong).is_err());
-        let update = select(&updater, manifest("1.0.0", "test"))
+        assert!(select(&updater, Channel::Stable, wrong).is_err());
+        let update = select(&updater, Channel::Stable, manifest("1.0.0", "test"))
             .unwrap()
             .unwrap();
         let mut slot = Some(Candidate {
@@ -345,7 +421,7 @@ mod tests {
             .unwrap();
         let data = fs::read(root.join(&filename)).unwrap();
         let release = |version| {
-            select(&updater, manifest(version, sig.trim()))
+            select(&updater, Channel::Stable, manifest(version, sig.trim()))
                 .unwrap()
                 .unwrap()
         };

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, RefreshCw, Settings, Trash2, X } from 'lucide-react';
+import { Download, FileUp, RefreshCw, Settings, Trash2, X } from 'lucide-react';
 import { maintenance, type DownloadProgress, type UpdateCheck } from './tauri-bridge';
 import { Button, errorMessage, IconButton, isMacPlatform } from './ui';
+import { MigrationPanel } from './MigrationPanel';
 
 const preference = 'devtools.updates.checkOnStart';
 type Task = 'check' | 'download' | 'install' | 'uninstall';
 
-export function AppMaintenance({ canExit }: { canExit: () => boolean }) {
+export function AppMaintenance({ canExit, canImport }: { canExit: () => boolean; canImport: () => boolean }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [info, setInfo] = useState<Awaited<ReturnType<typeof maintenance.info>>>();
   const [auto, setAuto] = useState(() => {
@@ -18,8 +19,12 @@ export function AppMaintenance({ canExit }: { canExit: () => boolean }) {
   const [task, setTask] = useState<Task>();
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState(false);
+  const [migrating, setMigrating] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const edition = info?.preview ? '测试版' : '应用';
+  const channel = info?.preview ? '测试' : '正式';
   const available = check?.state === 'available' ? check : undefined;
-  const exiting = task === 'install' || task === 'uninstall';
+  const exiting = importing || task === 'install' || task === 'uninstall';
   const mac = isMacPlatform();
 
   async function run(action: Task) {
@@ -70,8 +75,8 @@ export function AppMaintenance({ canExit }: { canExit: () => boolean }) {
     : ready ? '更新包已验证。安装将断开所有连接并重启应用，请先保存工作。'
     : available ? '可更新至 ' + available.version
     : check?.state === 'current' ? '已是最新版本。'
-    : check?.state === 'unpublished' ? '暂未找到测试通道的更新清单。'
-    : '从 GitHub 检查测试版更新，安装前会验证签名。';
+    : check?.state === 'unpublished' ? '暂未找到' + channel + '通道的更新清单。'
+    : '从 GitHub 检查' + channel + '版更新，安装前会验证签名。';
 
   return (
     <>
@@ -85,18 +90,21 @@ export function AppMaintenance({ canExit }: { canExit: () => boolean }) {
         {available && <span aria-label={title} />}
       </button>
       <dialog ref={dialog} className="dialog maintenance" aria-labelledby="maintenance-heading"
-        onCancel={event => { if (exiting) event.preventDefault(); }}>
+        onClose={() => setMigrating(false)} onCancel={event => { if (exiting) event.preventDefault(); }}>
         <header>
           <h2 id="maintenance-heading">应用设置</h2>
           <IconButton icon={X} label="关闭应用设置" disabled={exiting} onClick={() => dialog.current?.close()} />
         </header>
-        <div className="maintenance-version">DevTools Workbench Tauri
+        <div className="maintenance-version">{info?.productName ?? 'DevTools Workbench'}
           {info && <span>v{info.version} · {mac ? info.arch === 'aarch64' ? 'Apple Silicon' : 'Intel Mac' : 'Windows x64'}</span>}
         </div>
-        {confirm ? (
+        {migrating ? (
+          <MigrationPanel canImport={() => canImport() && canExit()} busy={importing}
+            setBusy={setImporting} back={() => setMigrating(false)} />
+        ) : confirm ? (
           <>
-            <h3>退出并卸载测试版？</h3>
-            <p>将断开连接并启动 Windows 卸载向导。若要保留连接和已保存的查询，请勿勾选删除应用数据。Electron 正式版不受影响。</p>
+            <h3>退出并卸载{edition}？</h3>
+            <p>将断开连接并启动 Windows 卸载向导。若要保留连接和已保存的查询，请勿勾选删除应用数据。</p>
             <div className="controls">
               <Button disabled={!!task} onClick={() => { setError(''); setConfirm(false); }}>取消</Button>
               <Button kind="danger" disabled={!!task} onClick={() => void run('uninstall')}>退出并启动卸载向导</Button>
@@ -127,11 +135,20 @@ export function AppMaintenance({ canExit }: { canExit: () => boolean }) {
             </div>}
             <section>
               <div className="maintenance-row">
+                <h3>旧版数据迁移</h3>
+                <Button size="sm" disabled={!!task} onClick={() => { setError(''); setMigrating(true); }}>
+                  <FileUp size={13} />从 Electron 导入…
+                </Button>
+              </div>
+              <p>导入连接及凭据、收藏 SQL、草稿、历史、主题和布局。</p>
+            </section>
+            <section>
+              <div className="maintenance-row">
                 <h3>卸载应用</h3>
                 <Button size="sm" disabled={!!task} onClick={() => {
                   if (mac) void run('uninstall');
                   else { setError(''); setConfirm(true); }
-                }}><Trash2 size={13} />卸载测试版…</Button>
+                }}><Trash2 size={13} />卸载{edition}…</Button>
               </div>
               <p>{mac ? '在系统确认后移入废纸篓，或在 Finder 中定位应用。' : '使用 Windows 卸载向导移除应用。'}默认保留连接和已保存的查询。</p>
             </section>

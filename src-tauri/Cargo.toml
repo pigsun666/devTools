@@ -1,6 +1,6 @@
 [package]
-name = "devtools-pg-prototype"
-version = "0.2.17"
+name = "devtools-workbench"
+version = "0.2.18"
 edition = "2021"
 publish = false
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 bench = runpy.run_path(str(root / "scripts/bench-mac.py"))
-program = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "src-tauri/target/release/devtools-pg-prototype"
+program = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "src-tauri/target/release/devtools-workbench"
 fixture = root / ".cache/pg-fixture"
 if not (fixture / "owned").is_file() or not (fixture / "data/postmaster.pid").is_file():
     sys.exit("Start scripts/pg-fixture.sh first")

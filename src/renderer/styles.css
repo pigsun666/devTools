@@ -1244,7 +1244,9 @@ details:not([open]) .group-chevron { transform: rotate(-90deg); }
   position: absolute; top: 5px; right: 4px; width: 8px; height: 8px;
   background: var(--accent-text); border-radius: 50%; box-shadow: 0 0 0 2px var(--bg-0);
 }
-.dialog.maintenance { user-select: text; width: min(456px, 90vw); }
+.dialog.maintenance { user-select: text; width: min(456px, 90vw); max-height: calc(100vh - 40px); overflow-y: auto; }
+.maintenance label.migration-choice { display: flex; margin: 10px 0; }
+.maintenance .input { width: 100%; }
 .maintenance header, .maintenance-row, .maintenance-version {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
 }

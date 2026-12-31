@@ -4,6 +4,7 @@
 mod bench;
 mod files;
 mod kafka;
+mod migration;
 mod pg;
 mod redis;
 mod service;
@@ -27,22 +28,25 @@ async fn desktop(
         return Err("未知的工作区。".into());
     }
     // Never race a database operation (including a commit or an import) with exit.
-    if matches!(method.as_str(), "installUpdate" | "uninstallApp") {
+    if matches!(
+        method.as_str(),
+        "installUpdate" | "uninstallApp" | "commitMigration"
+    ) {
         let _exclusive = maintenance
             .gate
             .try_write()
             .map_err(|_| "有操作正在进行，请稍后重试。")?;
         state.ensure_can_exit()?;
-        return if method == "uninstallApp" {
-            uninstall::start(&window).await
-        } else {
-            maintenance.install(&window, args.first()).await
+        return match method.as_str() {
+            "commitMigration" => state.commit_migration(args.first()),
+            "uninstallApp" => uninstall::start(&window).await,
+            _ => maintenance.install(&window, args.first()).await,
         };
     }
     let _active = maintenance
         .gate
         .try_read()
-        .map_err(|_| "正在安装更新或卸载应用。")?;
+        .map_err(|_| "正在迁移数据、安装更新或卸载应用。")?;
     match method.as_str() {
         "appInfo" => Ok(updates::info(&window)),
         "checkUpdate" => maintenance.check(&window).await,
