@@ -21,23 +21,34 @@ try {
   if (Test-Path -LiteralPath $folder) { throw 'Expected a clean runner.' }
   $arguments = "/S /D=$folder"
   if ($Stable) {
-    $stage = 'reject a conflicting Electron installation'
-    $oldKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DevToolsWorkbench'
-    if (Test-Path -LiteralPath $oldKey) { throw 'Expected an empty legacy registration' }
+    $stage = 'prepare an isolated Electron registration'
+    $oldKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\DevToolsWorkbench'
+    if (Test-Path -LiteralPath "HKCU:\$oldKey") { throw 'Expected an empty legacy registration' }
     $legacy = Join-Path $env:RUNNER_TEMP 'Old Electron'
     New-Item -ItemType Directory -Path $legacy | Out-Null
     $oldExe = Join-Path $legacy 'DevTools Workbench.exe'
     Set-Content -LiteralPath $oldExe -Value 'preserve'
-    New-Item -Path $oldKey | Out-Null
+    # A clean runner may not even have the per-user Uninstall parent key.
+    $currentUser = [Microsoft.Win32.Registry]::CurrentUser
+    $registration = $currentUser.CreateSubKey($oldKey)
     try {
-      New-ItemProperty -LiteralPath $oldKey -Name InstallLocation -Value $legacy | Out-Null
+      try {
+        $registration.SetValue('InstallLocation', $legacy, [Microsoft.Win32.RegistryValueKind]::String)
+      } finally {
+        $registration.Dispose()
+      }
+      if ((Get-ItemPropertyValue -LiteralPath "HKCU:\$oldKey" -Name InstallLocation) -ne $legacy) {
+        throw 'Could not verify the simulated Electron installation'
+      }
+      $stage = 'reject a conflicting Electron installation'
       $blocked = Start-Process -FilePath (Resolve-Path -LiteralPath $SetupPath).Path -ArgumentList $arguments -PassThru
-      if (-not $blocked.WaitForExit(120000) -or $blocked.ExitCode -ne 14) { throw 'Expected Electron conflict exit code 14' }
+      if (-not $blocked.WaitForExit(120000)) { throw 'Electron conflict check timed out' }
+      if ($blocked.ExitCode -ne 14) { throw "Expected Electron conflict exit code 14, got $($blocked.ExitCode)" }
       if ((Test-Path $exe) -or (Get-Content -LiteralPath $oldExe -Raw).Trim() -ne 'preserve') {
         throw 'Installer changed an existing installation'
       }
     } finally {
-      Remove-Item -LiteralPath $oldKey
+      $currentUser.DeleteSubKey($oldKey, $false)
     }
     $stage = 'install'
     $arguments = '/S'
@@ -99,7 +110,7 @@ try {
   if (-not $webview) { throw 'No WebView2 browser process for the installed app' }
   Write-Host "Verified responsive window '$($app.MainWindowTitle)' and WebView2 for PID $($app.Id)"
 } catch {
-  Write-Output "::error::Windows $stage failed - $($_.Exception.Message)"
+  Write-Output "::error::Windows $stage failed at line $($_.InvocationInfo.ScriptLineNumber) - $($_.Exception.Message)"
   if (Test-Path $stderr) { Get-Content $stderr -Tail 15 | ForEach-Object { Write-Output "::error::$_" } }
   Get-WinEvent -FilterHashtable @{ LogName='Application'; StartTime=$started; Level=2 } -ErrorAction SilentlyContinue |
     Where-Object Message -Match $config.mainBinaryName | Select-Object -First 2 -ExpandProperty Message
