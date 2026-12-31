@@ -5,7 +5,6 @@ const { mkdtempSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { onQuit } = require('./cleanup.cjs');
 const { join } = require('node:path');
-const { pathToFileURL } = require('node:url');
 const { copySession, saveNew, seal, snapshot, validPassword } = require('./archive.cjs');
 
 // Keep package.json's productName identical to Electron Workbench. Electron
@@ -29,7 +28,7 @@ async function start() {
   }
   await app.whenReady();
   const window = new BrowserWindow({
-    title, width: 520, height: 548, minWidth: 480, minHeight: 520, autoHideMenuBar: true,
+    title, width: 520, height: 548, minWidth: 480, minHeight: 520, autoHideMenuBar: true, show: false,
     webPreferences: {
       preload: join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true,
       nodeIntegration: false, spellcheck: false, devTools: false,
@@ -40,11 +39,19 @@ async function start() {
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   window.on('close', event => { if (busy) event.preventDefault(); });
   window.on('closed', () => app.quit());
+  // Bind IPC to the document Chromium actually committed for our fixed local
+  // file. On Windows, Node and Chromium can spell the same path differently.
+  await window.loadFile(html);
+  const frame = window.webContents.mainFrame;
+  const url = frame.url;
+  if (!url.startsWith('file:///') || !url.endsWith('/index.html')) throw new Error('Invalid migration page');
   ipcMain.handle('export-workbench', async (event, password, storage) => {
-    if (busy || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame ||
-        event.senderFrame.url !== pathToFileURL(html).href || !validPassword(password)) {
-      return { error: '本次导出请求无效。' };
+    if (event.sender !== window.webContents || event.senderFrame !== frame ||
+        frame !== window.webContents.mainFrame || frame.url !== url) {
+      return { error: '请从迁移助手主窗口导出。' };
     }
+    if (busy) return { error: '正在导出，请稍候。' };
+    if (!validPassword(password)) return { error: '请检查迁移口令的长度和字符。' };
     busy = true;
     try {
       const { canceled, filePath } = await dialog.showSaveDialog(window, {
@@ -64,7 +71,7 @@ async function start() {
       busy = false;
     }
   });
-  await window.loadFile(html);
+  window.show();
 }
 
 start().catch(async () => {
