@@ -33,7 +33,7 @@
 
 ## 经过批准的正式发布
 
-以下步骤仅用于今后获准发布时。新分支演练不会执行这些步骤。
+发布前请确认目标版本和提交。分支演练不会执行发布步骤。
 
 1. 同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 和 `src-tauri/Cargo.lock` 的三段版本号，准备 `releases/vX.Y.Z.md`。确认版本高于在用版本、提交已在 main 且测试通过。
 2. 安全备份与正式公钥配对的私钥。配置 Actions secret `TAURI_SIGNING_PRIVATE_KEY` 为私钥内容，有口令时配置 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥不得放入仓库或构建产物。此签名是在线更新的必要条件。更换密钥前必须规划能被旧公钥验证的过渡版本。

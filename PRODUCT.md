@@ -6,7 +6,7 @@ Windows and macOS desktop.
 
 ## Stack
 
-Electron, React, TypeScript and Electron Forge.
+Rust, Tauri, React and TypeScript. Electron supports the standalone migration assistant and legacy builds.
 
 ## Users
 

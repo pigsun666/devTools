@@ -6,7 +6,7 @@
 
 ## 下载与安装
 
-本分支是 Rust + Tauri 候选版。上面的下载链接指向已发布版本。Electron v0.2.16 及以前的安装说明见[旧版文档](https://github.com/pigsun666/devTools/blob/v0.2.16/README.md)。Actions 测试构件不会触发在线更新。
+从 v2.0.0 起，桌面端采用 Rust 和 Tauri。**从 Electron 升级请先用迁移助手导出数据，再安装新版。** Electron v0.2.16 及以前的安装说明见[旧版文档](https://github.com/pigsun666/devTools/blob/v0.2.16/README.md)。Actions 测试构件不会触发在线更新。
 
 | 电脑 | Tauri 安装包后缀 | 从 Electron 迁移时另选助手 |
 | --- | --- | --- |
@@ -14,7 +14,7 @@
 | Mac，Apple 芯片 | `-macOS-arm64.dmg` | `-macOS-arm64.zip` |
 | Mac，Intel 处理器 | `-macOS-x64.dmg` | `-macOS-x64.zip` |
 
-首次安装只需安装包。Windows 运行安装向导。Mac 把应用拖入「应用程序」并推出磁盘映像。运行安装包或迁移助手前，请核对同版本的 `SHA256SUMS.txt`，Windows 使用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名`，Mac 用 `shasum -a 256 文件名`。测试构建不带发布者证书。如设备不允许安装或文件来源不明，请停止操作。
+首次安装只需安装包。Windows 运行安装向导。Mac 把应用拖入「应用程序」并推出磁盘映像。运行安装包或迁移助手前，请核对同版本的 `SHA256SUMS.txt`，Windows 使用 PowerShell 的 `Get-FileHash -Algorithm SHA256 文件名`，Mac 用 `shasum -a 256 文件名`。未使用系统发布者证书的版本可能触发系统的开发者验证提示。如设备不允许安装或文件来源不明，请停止操作。
 
 ### 从 Electron 旧版升级
 
